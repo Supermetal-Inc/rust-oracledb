@@ -28,6 +28,7 @@
 // Defines the structures and enumeration containing database values.
 //-----------------------------------------------------------------------------
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::client::Client;
@@ -301,6 +302,17 @@ impl DbValue {
             let last_row = resp.get_last_row_fetched();
             return Ok(last_row.clone_column(column_num));
         }
+        Self::read_column(resp, buf, client, statement, metadata, in_fetch)
+    }
+
+    pub(crate) fn read_column(
+        resp: &mut Response,
+        buf: &mut ReadBuffer,
+        client: &Client,
+        statement: &CachedStatement,
+        metadata: &Metadata,
+        in_fetch: bool,
+    ) -> Result<Option<DbValue>, Error> {
         if metadata.is_array() {
             DbValue::array_from_response(
                 resp,
@@ -552,6 +564,17 @@ impl<'a> FromDbValue<'a> for String {
             }
             ColumnData::Owned(Some(DbValue::Number(v))) => Ok(v.to_string()),
             _ => Err(Self::unsupported_conversion(column_data)),
+        }
+    }
+}
+
+impl<'a> FromDbValue<'a> for Cow<'a, str> {
+    fn from_db_value(column_data: ColumnData<'a>) -> Result<Self, Error> {
+        match column_data {
+            ColumnData::Borrowed(Some(DbValue::String(value))) => {
+                Ok(Cow::Borrowed(value))
+            }
+            other => String::from_db_value(other).map(Cow::Owned),
         }
     }
 }

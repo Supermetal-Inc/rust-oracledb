@@ -287,3 +287,11 @@ values must fit Oracle NUMBER's numeric range and the driver's NUMBER
 representation. Values that cannot be represented return an error.
 
 [Apache Arrow]: https://docs.rs/crate/arrow/latest
+
+### Benchmarking streaming fetches
+
+With the example connection variables `RSO_EXAMPLES_CONNECT_STRING`,
+`RSO_EXAMPLES_MAIN_USER`, and `RSO_EXAMPLES_MAIN_PASSWORD` set, run
+`cargo bench --features arrow --bench query_arrow_batches`.
+The benchmark measures rows per second for text, integer, and fixed-scale decimal queries
+against `DUAL` and requires no fixture tables.

@@ -489,6 +489,7 @@ fn test_3809(
     let sql = format!("select {value} from dual");
     let error = conn
         .statement(&sql)?
+        .prefetch_rows(0)
         .with_requested_schema(schema)
         .build()?
         .query_arrow(oracledb::BindParameters::default())
@@ -565,6 +566,9 @@ fn test_3812(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
 }
 
 #[rstest]
+#[case::int32_positive_overflow("2147483648", DataType::Int32)]
+#[case::int32_negative_overflow("-2147483649", DataType::Int32)]
+#[case::int32_fraction("-0.001", DataType::Int32)]
 #[case::integer_overflow("128", DataType::Int8)]
 #[case::negative_unsigned("-1", DataType::UInt64)]
 #[case::fractional_integer("1.25", DataType::Int64)]
@@ -579,6 +583,7 @@ fn test_3813(
     let sql = format!("select {value} from dual");
     let error = conn
         .statement(&sql)?
+        .prefetch_rows(0)
         .with_requested_schema(schema)
         .build()?
         .query_arrow(oracledb::BindParameters::default())
@@ -1048,5 +1053,84 @@ fn test_3826(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
         assert!(!values.is_null(row));
         assert_eq!(values.value(row).to_string(), "1225");
     }
+    Ok(())
+}
+
+#[rstest]
+#[case(0)]
+#[case(2)]
+fn test_direct_numeric_repeats(
+    conn: oracledb::Connection,
+    #[case] prefetch: u32,
+) -> Result<(), oracledb::Error> {
+    let sql = "select case when level <= 4 then -2147483648 when level > 6 then 2147483647 end,
+        case when level <= 4 then -123.45 when level > 6 then 0.01 end
+        from dual connect by level <= 9 order by level";
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("N", DataType::Int32, true),
+        Field::new("D", DataType::Decimal128(8, 2), true),
+    ]));
+    let reader = conn
+        .statement(sql)?
+        .prefetch_rows(prefetch)
+        .fetch_array_size(2)
+        .arrow_batch_size(3)
+        .with_requested_schema(schema)
+        .build()?
+        .query_arrow_batches(oracledb::BindParameters::default())?;
+    let mut values = Vec::new();
+    for batch in reader {
+        let batch = batch?;
+        values.extend(
+            batch.column(0).as_primitive::<Int32Type>().iter().zip(
+                batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap()
+                    .iter(),
+            ),
+        );
+    }
+    let expected = [(Some(i32::MIN), Some(-12345)); 4]
+        .into_iter()
+        .chain([(None, None); 2])
+        .chain([(Some(i32::MAX), Some(1)); 3]);
+    assert!(values.into_iter().eq(expected));
+    Ok(())
+}
+
+#[rstest]
+#[case(0)]
+#[case(2)]
+fn test_direct_varchar_repeats(
+    conn: oracledb::Connection,
+    #[case] prefetch: u32,
+) -> Result<(), oracledb::Error> {
+    let sql = "select cast(case when level <= 4 then 'café' when level > 7 then '東京' end as varchar2(32)) from dual connect by level <= 12 order by level";
+    let reader = conn
+        .statement(sql)?
+        .prefetch_rows(prefetch)
+        .fetch_array_size(2)
+        .arrow_batch_size(3)
+        .build()?
+        .query_arrow_batches(oracledb::BindParameters::default())?;
+    let mut values = Vec::new();
+    for batch in reader {
+        let batch = batch?;
+        values.extend(
+            batch
+                .column(0)
+                .as_string::<i32>()
+                .iter()
+                .map(|s| s.map(str::to_owned)),
+        );
+    }
+    assert!(
+        values.iter().map(Option::as_deref).eq([Some("café"); 4]
+            .into_iter()
+            .chain([None; 3])
+            .chain([Some("東京"); 5]))
+    );
     Ok(())
 }

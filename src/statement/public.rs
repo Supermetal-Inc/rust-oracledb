@@ -67,6 +67,22 @@ impl Statement {
         )
     }
 
+    #[cfg(feature = "arrow")]
+    pub(crate) fn fetch_arrow(
+        &mut self,
+        last_row: Option<DbRow>,
+        writer: &mut crate::arrow::RecordBatchCreator,
+        limit: usize,
+    ) -> Result<Response, Error> {
+        self.client_ref.lock()?.fetch_arrow(
+            &mut self.statement,
+            &self.client_ref,
+            last_row,
+            writer,
+            limit,
+        )
+    }
+
     /// Gets the response to the execution of a statement. At this point binds
     /// have been checked and transformed (if needed) into the sequence
     /// required by the server.

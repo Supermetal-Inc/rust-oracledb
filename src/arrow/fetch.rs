@@ -28,7 +28,12 @@
 // Defines support for fetching query results as Arrow record batches.
 //-----------------------------------------------------------------------------
 
-use std::collections::HashMap;
+use crate::{
+    client::Client, db_value::DbValue, read_buffer::ReadBuffer,
+    statement::CachedStatement,
+};
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::builder::ArrayBuilder;
@@ -44,9 +49,12 @@ use arrow_array::builder::{
 use arrow_array::types::{
     Decimal128Type, Decimal256Type, validate_decimal_precision_and_scale,
 };
-use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 
+use super::number::NumberWriter;
+use super::varchar::VarcharWriter;
+use crate::FromDbValue;
 use crate::bind_params::BindParameters;
 use crate::constants;
 use crate::error::Error;
@@ -54,9 +62,10 @@ use crate::metadata::Metadata;
 use crate::ora_type::OracleNumber;
 use crate::ora_type::OracleTimestamp;
 use crate::response::Response;
+use crate::row::ColumnData;
 use crate::row::DbRow;
-use crate::row::Row;
 use crate::statement::Statement;
+use arrow_array::types::Int32Type;
 
 /// Streams query results as Arrow record batches.
 ///
@@ -94,45 +103,52 @@ impl<'params> ArrowBatchReader<'params> {
         &mut self,
         single_batch: bool,
     ) -> Result<RecordBatch, Error> {
-        let mut num_rows = 0;
-        let batch_size = if single_batch {
+        let limit = if single_batch {
             usize::MAX
         } else {
             self.statement.options().arrow_batch_size()
         };
-        while num_rows < batch_size {
-            // consume all of the rows that are in the buffer, up to the
-            // maximum specified
-            for row in self.pending_rows.by_ref().take(batch_size - num_rows) {
-                self.creator.add_row(&Row::new(&self.column_info, row))?;
-                num_rows += 1;
+        loop {
+            if let Some(batch) = self.creator.ready.pop_front() {
+                return Ok(batch);
             }
-
-            // if no rows remain, attempt to get more rows, either from the
-            // current input or from the next input, if one is available
-            if self.pending_rows.len() == 0 {
-                let response = if !self.end_of_fetch {
-                    self.statement.fetch(self.last_row.take())?
-                } else if self.param_index < self.params.num_rows() {
-                    let response = self.statement.get_execute_response(
-                        self.params.slice(self.param_index, 1),
-                        false,
-                    )?;
-                    self.param_index += 1;
-                    response
-                } else {
-                    break;
-                };
-                self.process_response(response);
+            if let Some(error) = self.creator.conversion_error.take() {
+                return Err(error);
             }
+            for row in self.pending_rows.by_ref() {
+                self.creator.add_row(&row)?;
+                if let Some(batch) = self.creator.finish_row(limit)? {
+                    return Ok(batch);
+                }
+            }
+            let response = if !self.end_of_fetch {
+                self.statement.fetch_arrow(
+                    self.last_row.take(),
+                    &mut self.creator,
+                    limit,
+                )?
+            } else if self.param_index < self.params.num_rows() {
+                self.creator.previous.clear();
+                let response = self.statement.get_execute_response(
+                    self.params.slice(self.param_index, 1),
+                    false,
+                )?;
+                self.param_index += 1;
+                response
+            } else {
+                return self.creator.create_batch();
+            };
+            self.process_response(response);
         }
-        self.creator.create_batch()
     }
 
     /// Returns whether any more batches remain. This is true if there are
     /// pending rows, pending fetches or pending inputs.
     fn has_more_batches(&self) -> bool {
-        self.pending_rows.len() > 0
+        !self.creator.ready.is_empty()
+            || self.creator.conversion_error.is_some()
+            || self.creator.rows != 0
+            || self.pending_rows.len() > 0
             || !self.end_of_fetch
             || self.param_index < self.params.num_rows()
     }
@@ -179,7 +195,7 @@ impl<'params> ArrowBatchReader<'params> {
         } else {
             Arc::new(default_schema(&column_info)?)
         };
-        let creator = RecordBatchCreator::new(schema)?;
+        let creator = RecordBatchCreator::new(schema, &column_info)?;
         let mut reader = Self {
             statement,
             params,
@@ -210,11 +226,18 @@ impl Iterator for ArrowBatchReader<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.has_more_batches() {
-            Some(self.get_next_batch(false).map_err(|error| {
-                self.end_of_fetch = true;
-                self.param_index = self.params.num_rows();
-                ArrowError::ExternalError(Box::new(error))
-            }))
+            match self.get_next_batch(false) {
+                Ok(batch) => (batch.num_rows() != 0).then_some(Ok(batch)),
+                Err(error) => {
+                    self.pending_rows = Vec::new().into_iter();
+                    self.creator.ready.clear();
+                    self.creator.rows = 0;
+                    self.creator.conversion_error = None;
+                    self.end_of_fetch = true;
+                    self.param_index = self.params.num_rows();
+                    Some(Err(ArrowError::ExternalError(Box::new(error))))
+                }
+            }
         } else {
             None
         }
@@ -358,201 +381,233 @@ fn validate_fetch_type(column: &Metadata, field: &Field) -> Result<(), Error> {
     }
 }
 
-/// Structure used for creating a record batch from the results of a fetch.
-struct RecordBatchCreator {
+pub(super) trait WireWriter {
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<(), Error>;
+    fn repeat(&mut self);
+}
+
+/// A typed builder and its conversion, selected once for each output field.
+pub(super) trait ColumnWriter: Send + Sync {
+    fn wire_writer(&mut self) -> Option<&mut dyn WireWriter> {
+        None
+    }
+    fn append(&mut self, value: ColumnData<'_>) -> Result<(), Error>;
+    fn finish(&mut self) -> ArrayRef;
+}
+
+struct TypedWriter<B, F> {
+    builder: B,
+    append_value: F,
+}
+
+impl<B, F> ColumnWriter for TypedWriter<B, F>
+where
+    B: ArrayBuilder,
+    F: Fn(&mut B, ColumnData<'_>) -> Result<(), Error> + Send + Sync,
+{
+    fn append(&mut self, value: ColumnData<'_>) -> Result<(), Error> {
+        (self.append_value)(&mut self.builder, value)
+    }
+
+    fn finish(&mut self) -> ArrayRef {
+        self.builder.finish()
+    }
+}
+
+fn column_writer(
+    data_type: &DataType,
+    column: &Metadata,
+) -> Result<Box<dyn ColumnWriter>, Error> {
+    macro_rules! writer {
+        ($builder:ty, $input:ty) => {
+            writer!($builder, $input, |value| Ok::<_, Error>(value))
+        };
+        ($builder:ty, $input:ty, $convert:expr) => {{
+            let builder = make_builder(data_type, 0)
+                .into_box_any()
+                .downcast::<$builder>()
+                .unwrap();
+            Box::new(TypedWriter {
+                builder: *builder,
+                append_value:
+                    move |builder: &mut $builder, value: ColumnData<'_>| {
+                        let value = Option::<$input>::from_db_value(value)?;
+                        builder
+                            .append_option(value.map($convert).transpose()?);
+                        Ok(())
+                    },
+            })
+        }};
+    }
+    Ok(match *data_type {
+        DataType::Boolean => writer!(BooleanBuilder, bool),
+        DataType::Binary => writer!(BinaryBuilder, &[u8]),
+        DataType::LargeBinary => writer!(LargeBinaryBuilder, &[u8]),
+        DataType::Utf8
+            if column.db_type() == crate::DB_TYPE_VARCHAR
+                && !column.is_array() =>
+        {
+            Box::new(VarcharWriter::new())
+        }
+        DataType::Utf8 => writer!(StringBuilder, Cow<'_, str>),
+        DataType::LargeUtf8 => writer!(LargeStringBuilder, Cow<'_, str>),
+        DataType::Int8 => writer!(Int8Builder, i8),
+        DataType::Int16 => writer!(Int16Builder, i16),
+        DataType::Int32 => Box::new(NumberWriter::<Int32Type> {
+            builder: Int32Builder::with_capacity(0),
+            options: (),
+            previous: None,
+        }),
+        DataType::Int64 => writer!(Int64Builder, i64),
+        DataType::UInt8 => writer!(UInt8Builder, u8),
+        DataType::UInt16 => writer!(UInt16Builder, u16),
+        DataType::UInt32 => writer!(UInt32Builder, u32),
+        DataType::UInt64 => writer!(UInt64Builder, u64),
+        DataType::Float32 => writer!(Float32Builder, f32),
+        DataType::Float64 => writer!(Float64Builder, f64),
+        DataType::Decimal128(p, s) => {
+            Box::new(NumberWriter::<Decimal128Type> {
+                builder: Decimal128Builder::with_capacity(0)
+                    .with_data_type(data_type.clone()),
+                options: (p, s),
+                previous: None,
+            })
+        }
+        DataType::Decimal256(p, s) => {
+            writer!(Decimal256Builder, OracleNumber, |v| v.as_decimal256(p, s))
+        }
+        DataType::Timestamp(unit, _) => match unit {
+            TimeUnit::Second => {
+                writer!(TimestampSecondBuilder, OracleTimestamp, |v| v
+                    .to_timestamp(unit))
+            }
+            TimeUnit::Millisecond => {
+                writer!(TimestampMillisecondBuilder, OracleTimestamp, |v| v
+                    .to_timestamp(unit))
+            }
+            TimeUnit::Microsecond => {
+                writer!(TimestampMicrosecondBuilder, OracleTimestamp, |v| v
+                    .to_timestamp(unit))
+            }
+            TimeUnit::Nanosecond => {
+                writer!(TimestampNanosecondBuilder, OracleTimestamp, |v| v
+                    .to_timestamp(unit))
+            }
+        },
+        _ => return Err(Error::unsupported_arrow_type(data_type.to_string())),
+    })
+}
+
+pub(crate) struct RecordBatchCreator {
+    // Oracle may omit a field equal to the previous row, even across fetches.
+    previous: Vec<Option<DbValue>>,
+    rows: usize,
+    ready: VecDeque<RecordBatch>,
+    conversion_error: Option<Error>,
     schema: SchemaRef,
-    builders: Vec<Box<dyn ArrayBuilder>>,
+    builders: Vec<Box<dyn ColumnWriter>>,
 }
 
 impl RecordBatchCreator {
-    /// Adds a row to the RecordBatch is being created.
-    fn add_row(&mut self, row: &Row) -> Result<(), Error> {
-        let fields = self.schema.fields();
-        for (column_index, field) in fields.into_iter().enumerate() {
-            let builder = &mut self.builders[column_index];
-            Self::add_value(row, field, builder, column_index)?;
+    pub(crate) fn start_fetch(&mut self, previous: Option<DbRow>) {
+        if let Some(row) = previous {
+            self.previous = row.into_values();
+        }
+        self.previous.resize_with(self.builders.len(), || None);
+    }
+
+    pub(crate) fn decode_row(
+        &mut self,
+        resp: &mut Response,
+        buf: &mut ReadBuffer,
+        client: &Client,
+        statement: &CachedStatement,
+        limit: usize,
+    ) -> Result<(), Error> {
+        for (i, ((slot, writer), metadata)) in self
+            .previous
+            .iter_mut()
+            .zip(&mut self.builders)
+            .zip(statement.out_metadata())
+            .enumerate()
+        {
+            if let Some(wire) = writer.wire_writer() {
+                let bytes = if metadata.is_null_by_describe() {
+                    Some(Cow::Borrowed(&[][..]))
+                } else if resp.is_duplicate_data(i) {
+                    None
+                } else {
+                    Some(buf.read_bytes_with_length()?)
+                };
+                if self.conversion_error.is_none() {
+                    if let Some(bytes) = bytes {
+                        self.conversion_error =
+                            wire.append_bytes(&bytes).err();
+                    } else {
+                        wire.repeat();
+                    }
+                }
+                continue;
+            }
+            if metadata.is_null_by_describe() {
+                *slot = None;
+            } else if !resp.is_duplicate_data(i) {
+                *slot = DbValue::read_column(
+                    resp, buf, client, statement, metadata, true,
+                )?;
+            }
+            // Drain the response on conversion failure so the connection stays usable.
+            if self.conversion_error.is_none() {
+                self.conversion_error =
+                    writer.append(ColumnData::Borrowed(slot)).err();
+            }
+        }
+        if self.conversion_error.is_none()
+            && let Some(batch) = self.finish_row(limit)?
+        {
+            self.ready.push_back(batch);
         }
         Ok(())
     }
 
-    /// Adds a value from the row to the Arrow array.
-    fn add_value(
-        row: &Row,
-        field: &Field,
-        builder: &mut Box<dyn ArrayBuilder>,
-        column_index: usize,
-    ) -> Result<(), Error> {
-        match field.data_type() {
-            DataType::Binary => builder
-                .as_any_mut()
-                .downcast_mut::<BinaryBuilder>()
-                .unwrap()
-                .append_option(row.get::<Option<Vec<u8>>>(column_index)?),
-            DataType::LargeBinary => builder
-                .as_any_mut()
-                .downcast_mut::<LargeBinaryBuilder>()
-                .unwrap()
-                .append_option(row.get::<Option<Vec<u8>>>(column_index)?),
-            DataType::Boolean => {
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<BooleanBuilder>()
-                    .unwrap()
-                    .append_option(row.get::<Option<bool>>(column_index)?);
-            }
-            DataType::Decimal128(precision, scale) => {
-                let value = row
-                    .get::<Option<OracleNumber>>(column_index)?
-                    .map(|v| v.as_decimal128(*precision, *scale))
-                    .transpose()?;
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<Decimal128Builder>()
-                    .unwrap()
-                    .append_option(value);
-            }
-            DataType::Decimal256(precision, scale) => {
-                let value = row
-                    .get::<Option<OracleNumber>>(column_index)?
-                    .map(|v| v.as_decimal256(*precision, *scale))
-                    .transpose()?;
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<Decimal256Builder>()
-                    .unwrap()
-                    .append_option(value);
-            }
-            DataType::Float32 => {
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<Float32Builder>()
-                    .unwrap()
-                    .append_option(row.get::<Option<f32>>(column_index)?);
-            }
-            DataType::Float64 => {
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<Float64Builder>()
-                    .unwrap()
-                    .append_option(row.get::<Option<f64>>(column_index)?);
-            }
-            DataType::Int8 => {
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<Int8Builder>()
-                    .unwrap()
-                    .append_option(row.get::<Option<i8>>(column_index)?);
-            }
-            DataType::Int16 => {
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<Int16Builder>()
-                    .unwrap()
-                    .append_option(row.get::<Option<i16>>(column_index)?);
-            }
-            DataType::Int32 => {
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<Int32Builder>()
-                    .unwrap()
-                    .append_option(row.get::<Option<i32>>(column_index)?);
-            }
-            DataType::Int64 => {
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<Int64Builder>()
-                    .unwrap()
-                    .append_option(row.get::<Option<i64>>(column_index)?);
-            }
-            DataType::Timestamp(time_unit, _) => {
-                let value = row
-                    .get::<Option<OracleTimestamp>>(column_index)?
-                    .map(|v| v.to_timestamp(*time_unit))
-                    .transpose()?;
-                match time_unit {
-                    TimeUnit::Second => builder
-                        .as_any_mut()
-                        .downcast_mut::<TimestampSecondBuilder>()
-                        .unwrap()
-                        .append_option(value),
-                    TimeUnit::Millisecond => builder
-                        .as_any_mut()
-                        .downcast_mut::<TimestampMillisecondBuilder>()
-                        .unwrap()
-                        .append_option(value),
-                    TimeUnit::Microsecond => builder
-                        .as_any_mut()
-                        .downcast_mut::<TimestampMicrosecondBuilder>()
-                        .unwrap()
-                        .append_option(value),
-                    TimeUnit::Nanosecond => builder
-                        .as_any_mut()
-                        .downcast_mut::<TimestampNanosecondBuilder>()
-                        .unwrap()
-                        .append_option(value),
-                }
-            }
-            DataType::UInt8 => {
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<UInt8Builder>()
-                    .unwrap()
-                    .append_option(row.get::<Option<u8>>(column_index)?);
-            }
-            DataType::UInt16 => {
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<UInt16Builder>()
-                    .unwrap()
-                    .append_option(row.get::<Option<u16>>(column_index)?);
-            }
-            DataType::UInt32 => {
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<UInt32Builder>()
-                    .unwrap()
-                    .append_option(row.get::<Option<u32>>(column_index)?);
-            }
-            DataType::UInt64 => {
-                builder
-                    .as_any_mut()
-                    .downcast_mut::<UInt64Builder>()
-                    .unwrap()
-                    .append_option(row.get::<Option<u64>>(column_index)?);
-            }
-            DataType::Utf8 => builder
-                .as_any_mut()
-                .downcast_mut::<StringBuilder>()
-                .unwrap()
-                .append_option(row.get::<Option<String>>(column_index)?),
-            DataType::LargeUtf8 => builder
-                .as_any_mut()
-                .downcast_mut::<LargeStringBuilder>()
-                .unwrap()
-                .append_option(row.get::<Option<String>>(column_index)?),
-            _ => {
-                return Err(Error::unsupported_arrow_type(
-                    field.data_type().to_string(),
-                ));
-            }
+    fn finish_row(
+        &mut self,
+        limit: usize,
+    ) -> Result<Option<RecordBatch>, Error> {
+        self.rows += 1;
+        (self.rows == limit).then(|| self.create_batch()).transpose()
+    }
+
+    fn add_row(&mut self, row: &DbRow) -> Result<(), Error> {
+        for (index, builder) in self.builders.iter_mut().enumerate() {
+            builder.append(ColumnData::Borrowed(row.get(index)?))?;
         }
         Ok(())
     }
 
     /// Creates the RecordBatch and returns it.
     fn create_batch(&mut self) -> Result<RecordBatch, Error> {
+        self.rows = 0;
         let arrays: Vec<arrow_array::ArrayRef> =
             self.builders.iter_mut().map(|b| b.finish()).collect();
         Ok(RecordBatch::try_new(self.schema.clone(), arrays)?)
     }
 
     /// Creates a new structure for creating a RecordBatch
-    fn new(schema: SchemaRef) -> Result<Self, Error> {
+    fn new(schema: SchemaRef, columns: &[Metadata]) -> Result<Self, Error> {
         let builders = schema
             .fields()
             .iter()
-            .map(|f| make_builder(f.data_type(), 0))
-            .collect();
-        Ok(Self { schema, builders })
+            .zip(columns)
+            .map(|(f, col)| column_writer(f.data_type(), col))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            schema,
+            builders,
+            previous: Vec::new(),
+            rows: 0,
+            ready: VecDeque::new(),
+            conversion_error: None,
+        })
     }
 }

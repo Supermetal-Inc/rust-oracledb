@@ -44,6 +44,11 @@ pub struct DbRow {
 }
 
 impl DbRow {
+    #[cfg(feature = "arrow")]
+    pub(crate) fn into_values(self) -> Vec<Option<DbValue>> {
+        self.column_values
+    }
+
     /// Clones a column in the row. Objects, collections, cursors and LOBs
     /// become null in the cloned row because they may not be cloned.
     fn clone_value(value: &Option<DbValue>) -> Option<DbValue> {

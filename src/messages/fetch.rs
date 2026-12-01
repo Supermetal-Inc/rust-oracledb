@@ -41,6 +41,9 @@ use crate::write_buffer::WriteBuffer;
 pub struct FetchMessage<'statement> {
     statement: &'statement mut CachedStatement,
     last_row: Option<DbRow>,
+    #[cfg(feature = "arrow")]
+    pub(crate) arrow:
+        Option<(&'statement mut crate::arrow::RecordBatchCreator, usize)>,
 }
 
 impl FetchMessage<'_> {
@@ -48,7 +51,12 @@ impl FetchMessage<'_> {
         statement: &'statement mut CachedStatement,
         last_row: Option<DbRow>,
     ) -> FetchMessage<'statement> {
-        FetchMessage { statement, last_row }
+        FetchMessage {
+            statement,
+            last_row,
+            #[cfg(feature = "arrow")]
+            arrow: None,
+        }
     }
 }
 
@@ -60,6 +68,16 @@ impl Message for FetchMessage<'_> {
         resp: &mut Response,
         buf: &mut ReadBuffer,
     ) -> Result<(), Error> {
+        #[cfg(feature = "arrow")]
+        if let Some((writer, limit)) = &mut self.arrow {
+            return writer.decode_row(
+                resp,
+                buf,
+                client,
+                self.statement,
+                *limit,
+            );
+        }
         resp.deserialize_row_data(buf, client, self.statement, true)
     }
 
