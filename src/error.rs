@@ -42,6 +42,7 @@ use crate::response::ResponseLocation;
 #[non_exhaustive]
 pub enum ErrorKind {
     ArrowOperation,
+    AuthRequiresTcps,
     CallTimeoutExceeded,
     CannotConvertToArrowDecimal(String, u8, i8),
     ColumnTruncated(usize, usize),
@@ -88,6 +89,7 @@ pub enum ErrorKind {
     PoolIncrementZero,
     PoolMaxInvalid,
     PoolNotOpen,
+    PrivateKeyInvalid(String),
     ServerVersionNotSupported,
     StreamOperation,
     TlsOperation,
@@ -97,6 +99,7 @@ pub enum ErrorKind {
     UnexpectedNegativeInteger,
     UnexpectedRefuse(String),
     UnexpectedResult,
+    UnknownPacketType(u8),
     UnknownServerSidePiggyback(u8),
     UnknownTtcMessageType(u8, ResponseLocation),
     UnsupportedArrowType(String),
@@ -128,7 +131,10 @@ pub struct Error(Box<ErrorInner>);
 
 impl fmt::Debug for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(fmt, "{}", self)?;
+        fmt.debug_struct("Error")
+            .field("kind", &self.0.kind)
+            .field("cause", &self.0.cause)
+            .finish()?;
         if self.0.backtrace.status()
             == std::backtrace::BacktraceStatus::Captured
         {
@@ -199,6 +205,9 @@ impl fmt::Display for Error {
             ErrorKind::ArrowOperation => {
                 fmt.write_str("Arrow operation failed")?
             }
+            ErrorKind::AuthRequiresTcps => fmt.write_str(
+                "authentication requires use of the tcps protocol",
+            )?,
             ErrorKind::CallTimeoutExceeded => {
                 fmt.write_str("the configured call timeout was exceeded")?
             }
@@ -379,6 +388,10 @@ impl fmt::Display for Error {
             ErrorKind::ServerVersionNotSupported => fmt.write_str(
                 "connections to this database server are not supported",
             )?,
+            ErrorKind::PrivateKeyInvalid(s) => write!(
+                fmt,
+                "private key for OCI IAM token authentication is invalid: {s}"
+            )?,
             ErrorKind::StreamOperation => {
                 fmt.write_str("stream operation failed")?
             }
@@ -405,6 +418,11 @@ impl fmt::Display for Error {
             ErrorKind::UnexpectedResult => {
                 fmt.write_str("unexpected result")?
             }
+            ErrorKind::UnknownPacketType(packet_type) => write!(
+                fmt,
+                "internal error: unknown packet type {} in connect phase",
+                packet_type
+            )?,
             ErrorKind::UnknownServerSidePiggyback(opcode) => write!(
                 fmt,
                 "internal error: unknown server-side piggyback opcode {opcode}"
@@ -502,6 +520,10 @@ impl Error {
             cause,
             backtrace: std::backtrace::Backtrace::capture(),
         }))
+    }
+
+    pub(crate) fn auth_requires_tcps() -> Self {
+        Self::new(ErrorKind::AuthRequiresTcps, None)
     }
 
     #[cfg(feature = "arrow")]
@@ -774,6 +796,10 @@ impl Error {
         Error::new(ErrorKind::PoolNotOpen, None)
     }
 
+    pub(crate) fn private_key_invalid(reason: String) -> Error {
+        Error::new(ErrorKind::PrivateKeyInvalid(reason), None)
+    }
+
     pub(crate) fn server_version_not_supported() -> Error {
         Error::new(ErrorKind::ServerVersionNotSupported, None)
     }
@@ -809,6 +835,10 @@ impl Error {
 
     pub(crate) fn unexpected_result() -> Error {
         Error::new(ErrorKind::UnexpectedResult, None)
+    }
+
+    pub(crate) fn unknown_packet_type(packet_type: u8) -> Error {
+        Error::new(ErrorKind::UnknownPacketType(packet_type), None)
     }
 
     pub(crate) fn unknown_server_side_piggyback(opcode: u8) -> Error {

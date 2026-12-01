@@ -26,7 +26,8 @@
 // test_2900_pool()
 //-----------------------------------------------------------------------------
 
-use std::time::Duration;
+use rstest::*;
+use std::time::{Duration, Instant};
 
 mod common;
 
@@ -288,5 +289,38 @@ fn test_cancellation_handle_expires_on_pool_return()
     );
     handle.cancel()?;
     next_borrower.ping()?;
+    Ok(())
+}
+
+#[rstest]
+/// Tests that startup and on-demand growth complete the configured batch.
+#[case::startup(3, 16, 1, 3)]
+#[case::on_demand(0, 16, 4, 4)]
+#[case::fixed_size(2, 2, 0, 2)]
+fn test_2908(
+    #[case] min_connections: usize,
+    #[case] max_connections: usize,
+    #[case] connection_increment: usize,
+    #[case] expected_open_count: usize,
+) -> Result<(), oracledb::Error> {
+    let config =
+        pool_config(min_connections, max_connections, connection_increment)?;
+    let mut pool = oracledb::create_pool(config)?;
+    let connection = pool.acquire()?;
+
+    // Bound the wait so stalled growth fails instead of hanging the test.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let open_count = pool.open_count()?;
+        if open_count == expected_open_count || Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(pool.open_count()?, expected_open_count);
+
+    drop(connection);
+    pool.close()?;
+
     Ok(())
 }

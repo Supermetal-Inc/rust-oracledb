@@ -1,5 +1,48 @@
 # <a name="releasenotes"></a> rust-oracledb Release Notes
 
+## rust-oracledb 26.0.0-beta.7 (TBD)
+
+1.  Added support for [token authentication](#tokenauth)
+    ([issue 3](https://github.com/oracle/rust-oracledb/issues/3)).
+1.  Improved performance by reducing the number of copies made and by keeping
+    track of successfully decoded TTC messages
+    ([issue 73](https://github.com/oracle/rust-oracledb/issues/73) and
+    [issue 89](https://github.com/oracle/rust-oracledb/issues/89)).
+1.  Added [PoolConfig::set_proxy_user()](crate::PoolConfig::set_proxy_user())
+    and improved documentation for
+    [Config::set_user()](crate::Config::set_user()) as recommended
+    ([issue 92](https://github.com/oracle/rust-oracledb/issues/92)).
+1.  [ExecResult::rows_affected()](crate::ExecResult::rows_affected())
+    and
+    [ExecBatchResult::rows_affected()](crate::ExecBatchResult::rows_affected())
+    now return 0 when executing PL/SQL
+    ([issue 93](https://github.com/oracle/rust-oracledb/issues/93)).
+1.  Adjusted [Statement::execute_batch()](crate::Statement::execute_batch()),
+    [Statement::query_arrow()](crate::Statement::query_arrow()) and
+    [Statement::query_arrow_batches()](crate::Statement::query_arrow_batches())
+    to accept `impl Into<BindParameters>>` like their equivalents on
+    [Connection](crate::Connection)
+    ([issue 94](https://github.com/oracle/rust-oracledb/issues/94)).
+1.  Added internal authentication type and removed ``Config::set_user()``,
+    ``Config::set_password()`` and ``Config::set_new_password()`` in favor of
+    [Config::set_credentials()](crate::Config::set_credentials()) and
+    [Config::set_new_credentials()](crate::Config::set_new_credentials()).
+1.  Errors are now returned instead of panicking for unknown packet types,
+    non-numeric error codes in refuse packets and requests for Native Network
+    Encryption and Data Integrity (NNE)
+    ([issue 40](https://github.com/oracle/rust-oracledb/issues/40)).
+1.  Correct writing null boolean and DbObject values to the database.
+1.  Ensure that REF cursors use the full execute (and fetch) RPC instead of the
+    simple fetch RPC as some older databases require this.
+1.  Use `debug_struct()` for `Error` so that the cause is not lost when
+    debugging errors
+    ([issue 76](https://github.com/oracle/rust-oracledb/issues/76)).
+1.  Fixed bug which prevented connection pools from growing beyond one
+    connection when `min_connections` or `connection_increment` was greater
+    than one
+    ([issue 97](https://github.com/oracle/rust-oracledb/issues/97)).
+
+
 ## rust-oracledb 26.0.0-beta.6 (November 12, 2026)
 
 1.  Compilation is now deliberately restricted to 64-bit architectures in order

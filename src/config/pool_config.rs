@@ -228,8 +228,10 @@ impl PoolConfig {
     }
 
     /// Sets the user name and password to use for connecting to the database.
-    pub fn set_credentials(self, user: &str, password: &str) -> Self {
-        self.set_user(user).set_password(password)
+    pub fn set_credentials(mut self, user: &str, password: &str) -> Self {
+        self.connection_config =
+            self.connection_config.set_credentials(user, password);
+        self
     }
 
     /// Sets the driver name to use when connecting to the database.
@@ -270,12 +272,6 @@ impl PoolConfig {
         Ok(self)
     }
 
-    /// Sets the password to use when connecting to the database.
-    pub fn set_password(mut self, value: &str) -> Self {
-        self.connection_config = self.connection_config.set_password(value);
-        self
-    }
-
     /// Sets the interval after which a ping should be performed on a
     /// connection before being returned to the caller. A value of None implies
     /// that pings will never be performed.
@@ -300,6 +296,12 @@ impl PoolConfig {
         Ok(self)
     }
 
+    /// Sets the proxy user to use when connecting to the database.
+    pub fn set_proxy_user(mut self, value: &str) -> Self {
+        self.connection_config = self.connection_config.set_proxy_user(value);
+        self
+    }
+
     /// Sets the size to use for the statement cache associated with the
     /// connection to the database.
     pub fn set_stmtcachesize(mut self, value: usize) -> Self {
@@ -314,9 +316,22 @@ impl PoolConfig {
         self
     }
 
-    /// Sets the user to use when connecting to the database.
-    pub fn set_user(mut self, value: &str) -> Self {
-        self.connection_config = self.connection_config.set_user(value);
+    /// Sets the OAUTH token to use when connecting to the database.
+    pub fn set_token(mut self, token: &str) -> Self {
+        self.connection_config = self.connection_config.set_token(token);
+        self
+    }
+
+    /// Sets the IAM token and private key to use when connecting to the
+    /// database.
+    pub fn set_token_and_private_key(
+        mut self,
+        token: &str,
+        private_key: &str,
+    ) -> Self {
+        self.connection_config = self
+            .connection_config
+            .set_token_and_private_key(token, private_key);
         self
     }
 
