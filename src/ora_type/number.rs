@@ -45,6 +45,15 @@ use arrow_array::types::{ArrowPrimitiveType, Decimal256Type, DecimalType};
 #[cfg(feature = "arrow")]
 type Decimal256Value = <Decimal256Type as ArrowPrimitiveType>::Native;
 
+/// For positive padding, Arrow's maximum p-digit coefficient is 10^p - 1.
+#[cfg(feature = "arrow")]
+fn power_of_ten<D: DecimalType>(padding: usize) -> Option<D::Native> {
+    use arrow_array::ArrowNativeTypeOp;
+    D::MAX_FOR_EACH_PRECISION
+        .get(padding)
+        .map(|max| max.add_wrapping(D::Native::ONE))
+}
+
 /// Represents the value of NUMBER columns in the database.
 #[derive(Clone, Copy, PartialEq)]
 pub struct OracleNumber {
@@ -98,10 +107,9 @@ impl OracleNumber {
                 .add_wrapping(D::Native::usize_as(usize::from(digit)));
         }
         if padding > 0 {
-            value = ten
-                .pow_checked(padding as u32)
-                .and_then(|factor| value.mul_checked(factor))
-                .map_err(|_| out_of_range())?;
+            let factor = power_of_ten::<D>(padding as usize)
+                .ok_or_else(out_of_range)?;
+            value = value.mul_checked(factor).map_err(|_| out_of_range())?;
         }
         D::validate_decimal_precision(value, precision, scale)?;
         Ok(if self.is_positive { value } else { value.neg_wrapping() })

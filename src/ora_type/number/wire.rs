@@ -118,9 +118,9 @@ fn scaled_coefficient(bytes: &[u8], scale: i8) -> Result<Option<i128>, Error> {
         coefficient = next;
     }
     if shift > 0 {
-        let Some(value) = 10_i128
-            .checked_pow(shift as u32)
-            .and_then(|p| coefficient.checked_mul(p))
+        let Some(value) =
+            super::power_of_ten::<Decimal128Type>(shift as usize)
+                .and_then(|p| coefficient.checked_mul(p))
         else {
             return Ok(None);
         };
