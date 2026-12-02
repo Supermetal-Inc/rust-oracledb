@@ -132,9 +132,11 @@ impl<T: ByteArrayType> ColumnWriter for BytesWriter<T> {
     }
 
     fn finish(&mut self) -> ArrayRef {
-        if !self.validity.is_empty() {
-            self.carry =
-                self.last_start().map(|start| self.values[start..].to_vec());
+        if let Some(start) = self.last_start() {
+            self.values[start..]
+                .clone_into(self.carry.get_or_insert_with(Vec::new));
+        } else if !self.validity.is_empty() {
+            self.carry = None;
         }
         let offsets =
             std::mem::replace(&mut self.offsets, vec![T::Offset::usize_as(0)]);

@@ -91,21 +91,8 @@ pub struct ArrowBatchReader<'params> {
 }
 
 impl<'params> ArrowBatchReader<'params> {
-    /// Fills an output batch with fetched rows. There are three possibilities
-    /// for how output batches are determined:
-    ///     - all rows from all inputs are placed in one batch
-    ///     - all rows from one input are placed in one batch
-    ///     - rows from all inputs are split into chunks corresponding to the
-    ///       specified batch size
-    fn get_next_batch(
-        &mut self,
-        single_batch: bool,
-    ) -> Result<RecordBatch, Error> {
-        let limit = if single_batch {
-            usize::MAX
-        } else {
-            self.statement.options().arrow_batch_size()
-        };
+    /// Fills a batch up to the caller's row limit, across fetches and inputs.
+    fn get_next_batch(&mut self, limit: usize) -> Result<RecordBatch, Error> {
         loop {
             if let Some(batch) = self.creator.ready.pop_front() {
                 return Ok(batch);
@@ -113,8 +100,11 @@ impl<'params> ArrowBatchReader<'params> {
             if let Some(error) = self.creator.conversion_error.take() {
                 return Err(error);
             }
-            for row in self.pending_rows.by_ref() {
+            while let Some(row) = self.pending_rows.next() {
                 self.creator.add_row(&row)?;
+                if self.pending_rows.len() == 0 && !self.end_of_fetch {
+                    self.last_row = Some(row);
+                }
                 if let Some(batch) = self.creator.finish_row(limit)? {
                     return Ok(batch);
                 }
@@ -154,18 +144,13 @@ impl<'params> ArrowBatchReader<'params> {
     fn process_response(&mut self, mut response: Response) {
         self.end_of_fetch = response.is_end_of_fetch();
         if let Some(rows) = response.take_rows() {
-            if self.end_of_fetch {
-                self.last_row = None;
-            } else {
-                self.last_row = rows.last().cloned();
-            }
             self.pending_rows = rows.into_iter();
         }
     }
 
     /// Collects all responses into one batch without concatenating arrays.
     pub(crate) fn into_single_batch(mut self) -> Result<RecordBatch, Error> {
-        self.get_next_batch(true)
+        self.get_next_batch(usize::MAX)
     }
 
     /// Executes the first set of parameters and determines the schema.
@@ -193,7 +178,7 @@ impl<'params> ArrowBatchReader<'params> {
             statement,
             params,
             param_index: 1,
-            pending_rows: Vec::new().into_iter(),
+            pending_rows: Default::default(),
             column_info,
             creator,
             last_row: None,
@@ -219,10 +204,13 @@ impl Iterator for ArrowBatchReader<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.has_more_batches() {
-            match self.get_next_batch(false) {
+            match self
+                .get_next_batch(self.statement.options().arrow_batch_size())
+            {
                 Ok(batch) => (batch.num_rows() != 0).then_some(Ok(batch)),
                 Err(error) => {
-                    self.pending_rows = Vec::new().into_iter();
+                    self.pending_rows = Default::default();
+                    self.last_row = None;
                     self.creator.ready.clear();
                     self.creator.rows = 0;
                     self.creator.conversion_error = None;
