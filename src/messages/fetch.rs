@@ -74,7 +74,7 @@ impl Message for FetchMessage<'_> {
                 resp,
                 buf,
                 client,
-                self.statement,
+                self.statement.out_metadata(),
                 *limit,
             );
         }

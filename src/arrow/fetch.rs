@@ -31,7 +31,6 @@
 use crate::{
     client::Client,
     read_buffer::{FromBuf, ReadBuffer},
-    statement::CachedStatement,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -500,6 +499,9 @@ fn column_writer(
 
 pub(crate) struct RecordBatchCreator {
     simple_framing: bool,
+    // A partial TTC row is replayed from its first cell when more bytes arrive.
+    // Its already-appended prefix must still be read but must not be written twice.
+    appended_columns: usize,
     rows: usize,
     ready: VecDeque<RecordBatch>,
     conversion_error: Option<Error>,
@@ -536,13 +538,13 @@ impl RecordBatchCreator {
         resp: &mut Response,
         buf: &mut ReadBuffer,
         client: &Client,
-        statement: &CachedStatement,
+        columns: &[Metadata],
         limit: usize,
     ) -> Result<(), Error> {
         if self.simple_framing {
-            self.decode_cells::<true>(resp, buf, client, statement)?;
+            self.decode_cells::<true>(resp, buf, client, columns)?;
         } else {
-            self.decode_cells::<false>(resp, buf, client, statement)?;
+            self.decode_cells::<false>(resp, buf, client, columns)?;
         }
         if self.conversion_error.is_none()
             && let Some(batch) = self.finish_row(limit)?
@@ -556,16 +558,19 @@ impl RecordBatchCreator {
         resp: &mut Response,
         buf: &mut ReadBuffer,
         client: &Client,
-        statement: &CachedStatement,
+        columns: &[Metadata],
     ) -> Result<(), Error> {
         for (i, (writer, metadata)) in
-            self.builders.iter_mut().zip(statement.out_metadata()).enumerate()
+            self.builders.iter_mut().zip(columns).enumerate()
         {
+            let append =
+                self.conversion_error.is_none() && i >= self.appended_columns;
             if (SIMPLE || !metadata.is_null_by_describe())
                 && resp.is_duplicate_data(i)
             {
-                if self.conversion_error.is_none() {
+                if append {
                     writer.repeat();
+                    self.appended_columns = i + 1;
                 }
                 continue;
             }
@@ -587,14 +592,16 @@ impl RecordBatchCreator {
             } else {
                 buf.read_bytes_with_length()?
             };
-            if self.conversion_error.is_none() {
+            if append {
                 self.conversion_error =
                     writer.append_bytes(&bytes, client).err();
+                self.appended_columns = i + 1;
             }
             if !SIMPLE && !metadata.is_null_by_describe() {
                 buf.finish_long_column(typ)?;
             }
         }
+        self.appended_columns = 0;
         Ok(())
     }
 
@@ -633,9 +640,74 @@ impl RecordBatchCreator {
             schema,
             builders,
             simple_framing: false,
+            appended_columns: 0,
             rows: 0,
             ready: VecDeque::new(),
             conversion_error: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_partial_arrow_row() -> Result<(), Error> {
+        fn decode_with_splits(splits: &[usize]) -> Result<RecordBatch, Error> {
+            let columns = ["A", "B", "C", "D"].map(|name| {
+                Metadata::new_scalar(name, crate::DB_TYPE_VARCHAR, 8)
+            });
+            let schema = Schema::new(
+                columns
+                    .iter()
+                    .map(|col| Field::new(col.name(), DataType::Utf8, true))
+                    .collect::<Vec<_>>(),
+            );
+            let mut creator =
+                RecordBatchCreator::new(Arc::new(schema), &columns)?;
+            assert!(creator.prepare_fetch(&columns));
+            let client = Client::new(crate::Config::default(), String::new());
+            let mut response = Response::new();
+            let mut first = ReadBuffer::from_bytes(b"\x01a\x01b\x01c\x01d");
+            creator.decode_row(
+                &mut response,
+                &mut first,
+                &client,
+                &columns,
+                2,
+            )?;
+
+            // Repeat A from the first row. B is NULL, C is "xy" and D is "end".
+            response.deserialize_bit_vector(&mut ReadBuffer::from_bytes(
+                &[1, 4, 0b1110],
+            ))?;
+            let row = b"\x00\x02xy\x03end";
+            let mut buf = ReadBuffer::from_bytes(&[]);
+            response.save_buf_pos(&buf);
+            let mut start = 0;
+            for &end in splits {
+                buf.add_bytes(&row[start..end]);
+                let err = creator
+                    .decode_row(&mut response, &mut buf, &client, &columns, 2)
+                    .unwrap_err();
+                assert!(err.is_out_of_data());
+                response.restore_buf_pos(&mut buf);
+                start = end;
+            }
+            buf.add_bytes(&row[start..]);
+            creator.decode_row(
+                &mut response,
+                &mut buf,
+                &client,
+                &columns,
+                2,
+            )?;
+            Ok(creator.ready.pop_front().expect("two complete rows"))
+        }
+
+        // Run out of bytes inside C, then inside D on the first replay.
+        assert_eq!(decode_with_splits(&[3, 6])?, decode_with_splits(&[])?);
+        Ok(())
     }
 }

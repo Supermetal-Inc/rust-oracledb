@@ -959,7 +959,7 @@ impl Client {
         writer: &mut crate::arrow::RecordBatchCreator,
         limit: usize,
     ) -> Result<Response, Error> {
-        // Partial-packet replay and deferred locator/object finalization use staged rows.
+        // Older protocols, REF cursors and deferred values use staged rows.
         if !self.supports_end_of_response()
             || statement.sql().is_empty()
             || !writer.prepare_fetch(statement.out_metadata())
