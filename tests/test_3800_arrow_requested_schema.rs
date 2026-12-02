@@ -1134,3 +1134,113 @@ fn test_direct_varchar_repeats(
     );
     Ok(())
 }
+
+/// Run the same result through execute-prefetched DbValues and through wire
+/// writers. The repeating rows cross both fetch and Arrow batch boundaries.
+#[rstest]
+fn direct_scalars_match_staged(
+    conn: oracledb::Connection,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use DataType::*;
+    let fields = [
+        ("cast(x as number(2))", Int8),
+        ("cast(x as number(4))", Int16),
+        ("cast(x as number(9))", Int32),
+        ("cast(x as number(18))", Int64),
+        ("abs(x)", UInt8),
+        ("abs(x)", UInt16),
+        ("abs(x)", UInt32),
+        ("abs(x)", UInt64),
+        ("x / 7", Float32),
+        ("x / 7", Float64),
+        ("x / 100", Decimal128(12, 2)),
+        ("x * 1e40", Decimal256(60, 4)),
+        ("x / 100", Utf8),
+        ("x / 100", LargeUtf8),
+        ("cast(x as binary_float)", Float32),
+        ("cast(x as binary_double)", Float64),
+        (
+            "case when x is null then null when x > 0 then true else false end",
+            Boolean,
+        ),
+        ("cast(to_char(x) as char(12))", Utf8),
+        ("to_char(x)", LargeUtf8),
+        ("cast(to_char(x) || '東京' as nvarchar2(10))", Utf8),
+        ("cast(to_char(x) || 'é' as nchar(8))", LargeUtf8),
+        ("case when x is not null then hextoraw('0080ff') end", Binary),
+        ("case when x is not null then hextoraw('0080ff') end", LargeBinary),
+        ("date '2000-02-29' + x", Timestamp(TimeUnit::Second, None)),
+        (
+            "timestamp '2000-02-29 11:23:45.987654321' + numtodsinterval(x,'DAY')",
+            Timestamp(TimeUnit::Nanosecond, None),
+        ),
+        (
+            "cast(timestamp '2000-02-29 11:23:45 +03:00' + numtodsinterval(x,'DAY') as timestamp with time zone)",
+            Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        ),
+        (
+            "cast(timestamp '2000-02-29 11:23:45 +03:00' + numtodsinterval(x,'DAY') as timestamp with local time zone)",
+            Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+        ),
+    ];
+    let sql = format!(
+        "select {} from (select level id, case when level <= 4 then -11 when level > 7 then 12 end x from dual connect by level <= 12) order by id",
+        fields.iter().map(|(expr, _)| *expr).collect::<Vec<_>>().join(", ")
+    );
+    let schema = Arc::new(Schema::new(
+        fields
+            .iter()
+            .enumerate()
+            .map(|(i, (_, t))| Field::new(format!("c{i}"), t.clone(), true))
+            .collect::<Vec<_>>(),
+    ));
+    let run = |prefetch| -> Result<Vec<_>, Box<dyn std::error::Error>> {
+        Ok(conn
+            .statement(&sql)?
+            .prefetch_rows(prefetch)
+            .fetch_array_size(2)
+            .arrow_batch_size(3)
+            .with_requested_schema(schema.clone())
+            .build()?
+            .query_arrow_batches(oracledb::BindParameters::default())?
+            .collect::<Result<Vec<_>, _>>()?)
+    };
+    let staged = run(32)?;
+    assert_eq!(staged.len(), 4);
+    assert_eq!(run(0)?, staged);
+    assert_eq!(run(2)?, staged);
+    Ok(())
+}
+
+#[rstest]
+#[case("128", DataType::Int8)]
+#[case("-1", DataType::UInt64)]
+#[case("1.5", DataType::Int16)]
+#[case("1e30", DataType::Int64)]
+#[case("1.234", DataType::Decimal256(20, 2))]
+fn direct_errors_match_staged(
+    conn: oracledb::Connection,
+    #[case] value: &str,
+    #[case] ty: DataType,
+) -> Result<(), oracledb::Error> {
+    let sql = format!(
+        "select case when level <= 2 then 1 else {value} end from dual connect by level <= 5 order by level"
+    );
+    let schema = Arc::new(Schema::new(vec![Field::new("n", ty, true)]));
+    let run = |prefetch| -> Result<_, oracledb::Error> {
+        let mut reader = conn
+            .statement(&sql)?
+            .prefetch_rows(prefetch)
+            .fetch_array_size(8)
+            .arrow_batch_size(2)
+            .with_requested_schema(schema.clone())
+            .build()?
+            .query_arrow_batches(oracledb::BindParameters::default())?;
+        let first = reader.next().unwrap().unwrap();
+        let error = reader.next().unwrap().unwrap_err();
+        assert!(reader.next().is_none());
+        Ok((first, error.to_string()))
+    };
+    assert_eq!(run(0)?, run(10)?);
+    Ok(())
+}

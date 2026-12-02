@@ -30,7 +30,7 @@
 
 mod interval_ds;
 mod interval_ym;
-mod number;
+pub(crate) mod number;
 mod timestamp;
 
 pub use interval_ds::OracleIntervalDS;

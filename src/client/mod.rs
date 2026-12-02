@@ -969,7 +969,7 @@ impl Client {
         {
             return self.fetch(statement, client_ref, last_row);
         }
-        writer.start_fetch(last_row);
+        writer.prepare_fetch(statement.out_metadata());
         let mut message = FetchMessage::new(statement, None);
         message.arrow = Some((writer, limit));
         self.process_message(&mut message)

@@ -29,7 +29,8 @@
 //-----------------------------------------------------------------------------
 
 use crate::{
-    client::Client, db_value::DbValue, read_buffer::ReadBuffer,
+    client::Client,
+    read_buffer::{FromBuf, ReadBuffer},
     statement::CachedStatement,
 };
 use std::borrow::Cow;
@@ -37,11 +38,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::builder::ArrayBuilder;
-use arrow_array::builder::make_builder;
+
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Decimal128Builder, Decimal256Builder,
-    Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder,
-    Int64Builder, LargeBinaryBuilder, LargeStringBuilder, StringBuilder,
+    BooleanBuilder, Decimal128Builder, Decimal256Builder, Float32Builder,
+    Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder,
     TimestampMicrosecondBuilder, TimestampMillisecondBuilder,
     TimestampNanosecondBuilder, TimestampSecondBuilder, UInt8Builder,
     UInt16Builder, UInt32Builder, UInt64Builder,
@@ -52,8 +52,7 @@ use arrow_array::types::{
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 
-use super::number::NumberWriter;
-use super::varchar::VarcharWriter;
+use super::bytes::BytesWriter;
 use crate::FromDbValue;
 use crate::bind_params::BindParameters;
 use crate::constants;
@@ -61,11 +60,14 @@ use crate::error::Error;
 use crate::metadata::Metadata;
 use crate::ora_type::OracleNumber;
 use crate::ora_type::OracleTimestamp;
+use crate::ora_type::number::wire as number;
 use crate::response::Response;
 use crate::row::ColumnData;
 use crate::row::DbRow;
 use crate::statement::Statement;
-use arrow_array::types::Int32Type;
+use arrow_array::types::{
+    BinaryType, LargeBinaryType, LargeUtf8Type, Utf8Type,
+};
 
 /// Streams query results as Arrow record batches.
 ///
@@ -128,7 +130,6 @@ impl<'params> ArrowBatchReader<'params> {
                     limit,
                 )?
             } else if self.param_index < self.params.num_rows() {
-                self.creator.previous.clear();
                 let response = self.statement.get_execute_response(
                     self.params.slice(self.param_index, 1),
                     false,
@@ -381,34 +382,54 @@ fn validate_fetch_type(column: &Metadata, field: &Field) -> Result<(), Error> {
     }
 }
 
-pub(super) trait WireWriter {
-    fn append_bytes(&mut self, bytes: &[u8]) -> Result<(), Error>;
-    fn repeat(&mut self);
-}
-
-/// A typed builder and its conversion, selected once for each output field.
 pub(super) trait ColumnWriter: Send + Sync {
-    fn wire_writer(&mut self) -> Option<&mut dyn WireWriter> {
-        None
-    }
+    fn append_bytes(
+        &mut self,
+        bytes: &[u8],
+        client: &Client,
+    ) -> Result<(), Error>;
+    fn repeat(&mut self);
     fn append(&mut self, value: ColumnData<'_>) -> Result<(), Error>;
     fn finish(&mut self) -> ArrayRef;
 }
 
-struct TypedWriter<B, F> {
+struct ScalarWriter<B, N, D, S, A> {
     builder: B,
-    append_value: F,
+    previous: Option<N>,
+    decode: D,
+    staged: S,
+    push: A,
 }
 
-impl<B, F> ColumnWriter for TypedWriter<B, F>
+impl<B, N, D, S, A> ColumnWriter for ScalarWriter<B, N, D, S, A>
 where
     B: ArrayBuilder,
-    F: Fn(&mut B, ColumnData<'_>) -> Result<(), Error> + Send + Sync,
+    N: Copy + Send + Sync,
+    D: Fn(&[u8], &Client) -> Result<N, Error> + Send + Sync,
+    S: Fn(ColumnData<'_>) -> Result<Option<N>, Error> + Send + Sync,
+    A: Fn(&mut B, Option<N>) + Send + Sync,
 {
-    fn append(&mut self, value: ColumnData<'_>) -> Result<(), Error> {
-        (self.append_value)(&mut self.builder, value)
+    fn append_bytes(
+        &mut self,
+        bytes: &[u8],
+        client: &Client,
+    ) -> Result<(), Error> {
+        self.previous = if bytes.is_empty() {
+            None
+        } else {
+            Some((self.decode)(bytes, client)?)
+        };
+        self.repeat();
+        Ok(())
     }
-
+    fn append(&mut self, value: ColumnData<'_>) -> Result<(), Error> {
+        self.previous = (self.staged)(value)?;
+        self.repeat();
+        Ok(())
+    }
+    fn repeat(&mut self) {
+        (self.push)(&mut self.builder, self.previous);
+    }
     fn finish(&mut self) -> ArrayRef {
         self.builder.finish()
     }
@@ -418,89 +439,112 @@ fn column_writer(
     data_type: &DataType,
     column: &Metadata,
 ) -> Result<Box<dyn ColumnWriter>, Error> {
-    macro_rules! writer {
-        ($builder:ty, $input:ty) => {
-            writer!($builder, $input, |value| Ok::<_, Error>(value))
-        };
-        ($builder:ty, $input:ty, $convert:expr) => {{
-            let builder = make_builder(data_type, 0)
-                .into_box_any()
-                .downcast::<$builder>()
-                .unwrap();
-            Box::new(TypedWriter {
-                builder: *builder,
-                append_value:
-                    move |builder: &mut $builder, value: ColumnData<'_>| {
-                        let value = Option::<$input>::from_db_value(value)?;
-                        builder
-                            .append_option(value.map($convert).transpose()?);
-                        Ok(())
-                    },
+    let db = column.db_type();
+    macro_rules! scalar {
+        ($builder:ty, $decode:expr, $stage:expr) => {
+            Box::new(ScalarWriter {
+                builder: <$builder>::with_capacity(0)
+                    .with_data_type(data_type.clone()),
+                previous: None,
+                decode: $decode,
+                staged: $stage,
+                push: <$builder>::append_option,
             })
-        }};
+        };
+    }
+    macro_rules! integer {
+        ($b:ty, $n:ty) => {
+            scalar!(
+                $b,
+                |bytes: &[u8], _: &Client| number::integer::<$n>(bytes),
+                |v: ColumnData<'_>| Option::<$n>::from_db_value(v)
+            )
+        };
+    }
+    macro_rules! float {
+        ($b:ty, $n:ty) => {
+            scalar!(
+                $b,
+                move |bytes: &[u8], _: &Client| if db == crate::DB_TYPE_NUMBER
+                {
+                    OracleNumber::from_buf(bytes).as_float::<$n>()
+                } else {
+                    Ok(<$n>::from_buf(bytes))
+                },
+                |v: ColumnData<'_>| Option::<$n>::from_db_value(v)
+            )
+        };
     }
     Ok(match *data_type {
-        DataType::Boolean => writer!(BooleanBuilder, bool),
-        DataType::Binary => writer!(BinaryBuilder, &[u8]),
-        DataType::LargeBinary => writer!(LargeBinaryBuilder, &[u8]),
-        DataType::Utf8
-            if column.db_type() == crate::DB_TYPE_VARCHAR
-                && !column.is_array() =>
-        {
-            Box::new(VarcharWriter::new())
+        DataType::Utf8 => Box::new(BytesWriter::<Utf8Type>::new(db)),
+        DataType::LargeUtf8 => Box::new(BytesWriter::<LargeUtf8Type>::new(db)),
+        DataType::Binary => Box::new(BytesWriter::<BinaryType>::new(db)),
+        DataType::LargeBinary => {
+            Box::new(BytesWriter::<LargeBinaryType>::new(db))
         }
-        DataType::Utf8 => writer!(StringBuilder, Cow<'_, str>),
-        DataType::LargeUtf8 => writer!(LargeStringBuilder, Cow<'_, str>),
-        DataType::Int8 => writer!(Int8Builder, i8),
-        DataType::Int16 => writer!(Int16Builder, i16),
-        DataType::Int32 => Box::new(NumberWriter::<Int32Type> {
-            builder: Int32Builder::with_capacity(0),
-            options: (),
+        DataType::Boolean => Box::new(ScalarWriter {
+            builder: BooleanBuilder::with_capacity(0),
             previous: None,
+            decode: |bytes: &[u8], _: &Client| Ok(bool::from_buf(bytes)),
+            staged: |v: ColumnData<'_>| Option::<bool>::from_db_value(v),
+            push: BooleanBuilder::append_option,
         }),
-        DataType::Int64 => writer!(Int64Builder, i64),
-        DataType::UInt8 => writer!(UInt8Builder, u8),
-        DataType::UInt16 => writer!(UInt16Builder, u16),
-        DataType::UInt32 => writer!(UInt32Builder, u32),
-        DataType::UInt64 => writer!(UInt64Builder, u64),
-        DataType::Float32 => writer!(Float32Builder, f32),
-        DataType::Float64 => writer!(Float64Builder, f64),
-        DataType::Decimal128(p, s) => {
-            Box::new(NumberWriter::<Decimal128Type> {
-                builder: Decimal128Builder::with_capacity(0)
-                    .with_data_type(data_type.clone()),
-                options: (p, s),
-                previous: None,
-            })
+        DataType::Int8 => integer!(Int8Builder, i8),
+        DataType::Int16 => integer!(Int16Builder, i16),
+        DataType::Int32 => integer!(Int32Builder, i32),
+        DataType::Int64 => integer!(Int64Builder, i64),
+        DataType::UInt8 => integer!(UInt8Builder, u8),
+        DataType::UInt16 => integer!(UInt16Builder, u16),
+        DataType::UInt32 => integer!(UInt32Builder, u32),
+        DataType::UInt64 => integer!(UInt64Builder, u64),
+        DataType::Float32 => float!(Float32Builder, f32),
+        DataType::Float64 => float!(Float64Builder, f64),
+        DataType::Decimal128(p, s) => scalar!(
+            Decimal128Builder,
+            move |bytes: &[u8], _: &Client| number::decimal128(bytes, p, s),
+            move |v: ColumnData<'_>| Option::<OracleNumber>::from_db_value(v)?
+                .map(|n| n.as_decimal128(p, s))
+                .transpose()
+        ),
+        DataType::Decimal256(p, s) => scalar!(
+            Decimal256Builder,
+            move |bytes: &[u8], _: &Client| OracleNumber::from_buf(bytes)
+                .as_decimal256(p, s),
+            move |v: ColumnData<'_>| Option::<OracleNumber>::from_db_value(v)?
+                .map(|n| n.as_decimal256(p, s))
+                .transpose()
+        ),
+        DataType::Timestamp(unit, _) => {
+            let decode = move |bytes: &[u8], client: &Client| {
+                OracleTimestamp::from_fetch_bytes(bytes, db, client)?
+                    .to_timestamp(unit)
+            };
+            let staged = move |v: ColumnData<'_>| {
+                Option::<OracleTimestamp>::from_db_value(v)?
+                    .map(|t| t.to_timestamp(unit))
+                    .transpose()
+            };
+            match unit {
+                TimeUnit::Second => {
+                    scalar!(TimestampSecondBuilder, decode, staged)
+                }
+                TimeUnit::Millisecond => {
+                    scalar!(TimestampMillisecondBuilder, decode, staged)
+                }
+                TimeUnit::Microsecond => {
+                    scalar!(TimestampMicrosecondBuilder, decode, staged)
+                }
+                TimeUnit::Nanosecond => {
+                    scalar!(TimestampNanosecondBuilder, decode, staged)
+                }
+            }
         }
-        DataType::Decimal256(p, s) => {
-            writer!(Decimal256Builder, OracleNumber, |v| v.as_decimal256(p, s))
-        }
-        DataType::Timestamp(unit, _) => match unit {
-            TimeUnit::Second => {
-                writer!(TimestampSecondBuilder, OracleTimestamp, |v| v
-                    .to_timestamp(unit))
-            }
-            TimeUnit::Millisecond => {
-                writer!(TimestampMillisecondBuilder, OracleTimestamp, |v| v
-                    .to_timestamp(unit))
-            }
-            TimeUnit::Microsecond => {
-                writer!(TimestampMicrosecondBuilder, OracleTimestamp, |v| v
-                    .to_timestamp(unit))
-            }
-            TimeUnit::Nanosecond => {
-                writer!(TimestampNanosecondBuilder, OracleTimestamp, |v| v
-                    .to_timestamp(unit))
-            }
-        },
         _ => return Err(Error::unsupported_arrow_type(data_type.to_string())),
     })
 }
 
 pub(crate) struct RecordBatchCreator {
-    // Oracle may omit a field equal to the previous row, even across fetches.
-    previous: Vec<Option<DbValue>>,
+    simple_framing: bool,
     rows: usize,
     ready: VecDeque<RecordBatch>,
     conversion_error: Option<Error>,
@@ -509,11 +553,17 @@ pub(crate) struct RecordBatchCreator {
 }
 
 impl RecordBatchCreator {
-    pub(crate) fn start_fetch(&mut self, previous: Option<DbRow>) {
-        if let Some(row) = previous {
-            self.previous = row.into_values();
-        }
-        self.previous.resize_with(self.builders.len(), || None);
+    pub(crate) fn prepare_fetch(&mut self, columns: &[Metadata]) {
+        self.simple_framing = columns.iter().all(|m| {
+            !m.is_null_by_describe()
+                && !matches!(
+                    m.db_type().ora_type_num,
+                    constants::ORA_TYPE_NUM_ROWID
+                        | constants::ORA_TYPE_NUM_UROWID
+                        | constants::ORA_TYPE_NUM_LONG
+                        | constants::ORA_TYPE_NUM_LONG_RAW
+                )
+        });
     }
 
     pub(crate) fn decode_row(
@@ -524,48 +574,63 @@ impl RecordBatchCreator {
         statement: &CachedStatement,
         limit: usize,
     ) -> Result<(), Error> {
-        for (i, ((slot, writer), metadata)) in self
-            .previous
-            .iter_mut()
-            .zip(&mut self.builders)
-            .zip(statement.out_metadata())
-            .enumerate()
-        {
-            if let Some(wire) = writer.wire_writer() {
-                let bytes = if metadata.is_null_by_describe() {
-                    Some(Cow::Borrowed(&[][..]))
-                } else if resp.is_duplicate_data(i) {
-                    None
-                } else {
-                    Some(buf.read_bytes_with_length()?)
-                };
-                if self.conversion_error.is_none() {
-                    if let Some(bytes) = bytes {
-                        self.conversion_error =
-                            wire.append_bytes(&bytes).err();
-                    } else {
-                        wire.repeat();
-                    }
-                }
-                continue;
-            }
-            if metadata.is_null_by_describe() {
-                *slot = None;
-            } else if !resp.is_duplicate_data(i) {
-                *slot = DbValue::read_column(
-                    resp, buf, client, statement, metadata, true,
-                )?;
-            }
-            // Drain the response on conversion failure so the connection stays usable.
-            if self.conversion_error.is_none() {
-                self.conversion_error =
-                    writer.append(ColumnData::Borrowed(slot)).err();
-            }
+        if self.simple_framing {
+            self.decode_cells::<true>(resp, buf, client, statement)?;
+        } else {
+            self.decode_cells::<false>(resp, buf, client, statement)?;
         }
         if self.conversion_error.is_none()
             && let Some(batch) = self.finish_row(limit)?
         {
             self.ready.push_back(batch);
+        }
+        Ok(())
+    }
+    fn decode_cells<const SIMPLE: bool>(
+        &mut self,
+        resp: &mut Response,
+        buf: &mut ReadBuffer,
+        client: &Client,
+        statement: &CachedStatement,
+    ) -> Result<(), Error> {
+        for (i, (writer, metadata)) in
+            self.builders.iter_mut().zip(statement.out_metadata()).enumerate()
+        {
+            if (SIMPLE || !metadata.is_null_by_describe())
+                && resp.is_duplicate_data(i)
+            {
+                if self.conversion_error.is_none() {
+                    writer.repeat();
+                }
+                continue;
+            }
+            let typ = metadata.db_type().ora_type_num;
+            let bytes = if SIMPLE {
+                buf.read_bytes_with_length()?
+            } else if metadata.is_null_by_describe() {
+                Cow::Borrowed(&[][..])
+            } else if typ == constants::ORA_TYPE_NUM_ROWID {
+                Cow::Owned(
+                    crate::rowid::Rowid::read_optional(buf)?
+                        .map(|r| r.to_string().into_bytes())
+                        .unwrap_or_default(),
+                )
+            } else if typ == constants::ORA_TYPE_NUM_UROWID {
+                Cow::Owned(
+                    resp.deserialize_urowid(buf)?
+                        .unwrap_or_default()
+                        .into_bytes(),
+                )
+            } else {
+                buf.read_bytes_with_length()?
+            };
+            if self.conversion_error.is_none() {
+                self.conversion_error =
+                    writer.append_bytes(&bytes, client).err();
+            }
+            if !SIMPLE && !metadata.is_null_by_describe() {
+                buf.finish_long_column(typ)?;
+            }
         }
         Ok(())
     }
@@ -604,7 +669,7 @@ impl RecordBatchCreator {
         Ok(Self {
             schema,
             builders,
-            previous: Vec::new(),
+            simple_framing: false,
             rows: 0,
             ready: VecDeque::new(),
             conversion_error: None,

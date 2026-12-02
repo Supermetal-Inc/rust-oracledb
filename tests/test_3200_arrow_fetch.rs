@@ -307,14 +307,15 @@ fn test_3205(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
         common::create_table(&conn, "test_3205_long", "id number, c long")?;
     let _bytes_guard =
         common::create_table(&conn, "test_3205_raw", "id number, c long raw")?;
-    let text = "arrow long value".to_string();
-    let bytes = b"arrow long raw value".to_vec();
+    let text = "arrow long value".repeat(128);
+    let bytes = b"arrow long raw value".repeat(128);
     conn.execute("insert into test_3205_long values (:1, :2)", &[&1, &text])?;
     conn.execute("insert into test_3205_raw values (:1, :2)", &[&1, &bytes])?;
-    let text_batch = conn.query_arrow(
-        "select c from test_3205_long",
-        oracledb::BindParameters::default(),
-    )?;
+    let text_batch = conn
+        .statement("select c, id from test_3205_long")?
+        .prefetch_rows(0)
+        .build()?
+        .query_arrow(oracledb::BindParameters::default())?;
     assert_eq!(text_batch.schema().field(0).data_type(), &DataType::LargeUtf8);
     assert_eq!(
         text_batch
@@ -325,10 +326,11 @@ fn test_3205(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
             .value(0),
         text
     );
-    let bytes_batch = conn.query_arrow(
-        "select c from test_3205_raw",
-        oracledb::BindParameters::default(),
-    )?;
+    let bytes_batch = conn
+        .statement("select c, id from test_3205_raw")?
+        .prefetch_rows(0)
+        .build()?
+        .query_arrow(oracledb::BindParameters::default())?;
     assert_eq!(
         bytes_batch.schema().field(0).data_type(),
         &DataType::LargeBinary
@@ -774,5 +776,41 @@ fn test_3218_error_after_a_complete_batch_in_one_fetch(
     assert!(reader.next().is_none());
     drop(reader);
     assert_eq!(conn.query_row("select 1 from dual", &[])?.get::<i32>(0)?, 1);
+    Ok(())
+}
+
+#[rstest]
+#[case("test_arrow_heap_id", "")]
+#[case("test_arrow_iot_id", "organization index")]
+fn direct_rowids_match_row_api(
+    conn: oracledb::Connection,
+    #[case] table: &str,
+    #[case] options: &str,
+) -> Result<(), oracledb::Error> {
+    let _guard = common::create_table_with_options(
+        &conn,
+        table,
+        "id number primary key",
+        options,
+    )?;
+    conn.execute(
+        &format!(
+            "insert into {table} select level from dual connect by level <= 4"
+        ),
+        &[],
+    )?;
+    let sql = format!("select rowid, id from {table} order by id");
+    let expected = conn
+        .query(&sql, &[])?
+        .map(|row| row?.get::<String>(0))
+        .collect::<Result<Vec<_>, _>>()?;
+    let batch = conn
+        .statement(&sql)?
+        .prefetch_rows(0)
+        .fetch_array_size(2)
+        .build()?
+        .query_arrow(oracledb::BindParameters::default())?;
+    let ids = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    assert!(ids.iter().eq(expected.iter().map(|s| Some(s.as_str()))));
     Ok(())
 }

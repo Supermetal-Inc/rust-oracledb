@@ -55,6 +55,15 @@ pub struct OracleNumber {
 }
 
 impl OracleNumber {
+    pub(crate) fn as_float<T: FromStr>(&self) -> Result<T, Error>
+    where
+        T::Err: std::error::Error + Send + Sync + 'static,
+    {
+        self.to_string()
+            .parse::<T>()
+            .map_err(|e| Error::unexpected_error(Box::new(e)))
+    }
+
     /// Converts an OracleNumber to the i128 value expected for Arrow
     /// Decimal128 that fits within the specified precision and scale.
     #[cfg(feature = "arrow")]
@@ -191,6 +200,35 @@ impl OracleNumber {
     }
 }
 
+// Accumulate negative digits directly so the minimum signed integer is representable.
+macro_rules! checked_integer {
+    ($($t:ty),*) => {$(
+        impl TryFrom<&OracleNumber> for $t {
+            type Error = Error;
+            fn try_from(n: &OracleNumber) -> Result<Self, Error> {
+                let checked = || -> Option<Self> {
+                    if (!n.is_positive && Self::MIN == 0) || (n.num_digits != 0 && n.decimal_point_index < i16::from(n.num_digits)) {
+                        return None;
+                    }
+                    let mut value: Self = 0;
+                    for &digit in &n.digits[..usize::from(n.num_digits)] {
+                        let shifted = value.checked_mul(10)?;
+                        value = if n.is_positive { shifted.checked_add(digit as Self)? } else { shifted.checked_sub(digit as Self)? };
+                    }
+                    for _ in i16::from(n.num_digits)..n.decimal_point_index {
+                        value = value.checked_mul(10)?;
+                    }
+                    Some(value)
+                };
+                checked().ok_or_else(|| Error::unsupported_conversion("number", stringify!($t)))
+            }
+        }
+    )*};
+}
+checked_integer!(
+    i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
+);
+
 impl Default for OracleNumber {
     fn default() -> Self {
         Self {
@@ -246,27 +284,28 @@ impl fmt::Display for OracleNumber {
     }
 }
 
+/// Sign, base-100 exponent and mantissa shared by materialized and direct fetches.
+fn wire_parts(bytes: &[u8]) -> (bool, i16, &[u8]) {
+    let (&header, groups) = bytes.split_first().expect("non-null NUMBER");
+    if header >= 128 {
+        (true, i16::from(header) - 193, groups)
+    } else {
+        (
+            false,
+            i16::from(!header) - 193,
+            groups.strip_suffix(&[102]).unwrap_or(groups),
+        )
+    }
+}
+
+#[cfg(feature = "arrow")]
+pub(crate) mod wire;
+
 impl FromBuf for OracleNumber {
     fn from_buf(buf: &[u8]) -> Self {
-        // the first byte is the exponent; positive numbers have the highest
-        // order bit set, whereas negative numbers have the highest order bit
-        // cleared and the bits inverted
-        let is_positive = buf[0] & 0x80 != 0;
-        let mut exponent_byte = buf[0];
-        if !is_positive {
-            exponent_byte = !exponent_byte;
-        }
-        exponent_byte = exponent_byte.wrapping_sub(193);
-        let exponent: i16 = (exponent_byte as i8).into();
+        let (is_positive, exponent, groups) = wire_parts(buf);
         let mut decimal_point_index = exponent * 2 + 2;
-
-        // the remaining bytes are mantissa digits; check for a trailing 102
-        // byte for negative numbers and, if present, reduce the number of
-        // mantissa digits
-        let mut num_mantissa_digits = buf.len() - 1;
-        if !is_positive && buf[num_mantissa_digits] == 102 {
-            num_mantissa_digits -= 1;
-        }
+        let num_mantissa_digits = groups.len();
 
         // a mantissa length of 0 implies a value of 0 (positive) or a value of
         // -1e126 (if negative)
@@ -278,11 +317,11 @@ impl FromBuf for OracleNumber {
         // base-100 digit
         let mut num_digits = 0;
         let mut digits = [0u8; constants::ORA_NUM_MAX_DIGITS];
-        for i in 0..num_mantissa_digits {
+        for (i, &encoded) in groups.iter().enumerate() {
             // positive numbers have 1 added to them whereas negative numbers
             // are subtracted from the value 101
             let mantissa_byte =
-                if is_positive { buf[i + 1] - 1 } else { 101 - buf[i + 1] };
+                if is_positive { encoded - 1 } else { 101 - encoded };
 
             // process the first digit; leading zeroes are ignored
             let mut digit = mantissa_byte / 10;

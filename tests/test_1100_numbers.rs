@@ -447,3 +447,38 @@ fn test_1119(
     assert_eq!(result.out_bind_data().get::<i32>(0)?, expected);
     Ok(())
 }
+
+#[test]
+fn integer_conversions_match_formatted_number() {
+    macro_rules! check {
+        ($n:expr, $($t:ty),*) => { $(
+            assert_eq!(<$t>::try_from(&$n).ok(), $n.to_string().parse::<$t>().ok(), "{} as {}", $n, stringify!($t));
+        )* };
+    }
+    for text in [
+        "0",
+        "-0",
+        "-128",
+        "127",
+        "128",
+        "255",
+        "256",
+        "32768",
+        "-32769",
+        "2147483648",
+        "-9223372036854775808",
+        "18446744073709551615",
+        "18446744073709551616",
+        "-170141183460469231731687303715884105728",
+        "340282366920938463463374607431768211455",
+        "340282366920938463463374607431768211456",
+        "1000000000000000000000",
+        "-0.01",
+        "10.100",
+    ] {
+        let n = text.parse::<oracledb::OracleNumber>().unwrap();
+        check!(
+            n, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
+        );
+    }
+}

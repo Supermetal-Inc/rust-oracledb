@@ -29,8 +29,8 @@
 //-----------------------------------------------------------------------------
 
 mod bind;
+mod bytes;
 mod fetch;
-mod number;
 
 pub use fetch::ArrowBatchReader;
 pub(crate) use fetch::RecordBatchCreator;
@@ -39,4 +39,3 @@ pub(crate) use bind::column_db_type;
 pub(crate) use bind::column_max_size;
 pub(crate) use bind::validate_column;
 pub(crate) use bind::write_to_buf;
-mod varchar;

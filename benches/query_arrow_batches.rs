@@ -24,7 +24,9 @@
 
 use std::hint::black_box;
 
-use arrow_array::{Decimal128Array, Int32Array, StringArray};
+use arrow_array::{
+    BinaryArray, Decimal128Array, Int32Array, Int64Array, StringArray,
+};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use oracledb::BindParameters;
 
@@ -42,6 +44,8 @@ fn query_arrow_batches(c: &mut Criterion) {
     for (name, expr) in [
         ("varchar2", "lpad(to_char(level, 'FM99999'), 64, 'x')"),
         ("int32", "cast(level as number(9,0))"),
+        ("int64", "cast(level as number(18,0))"),
+        ("raw16", "hextoraw(lpad(to_char(level, 'FMXXXX'), 32, '0'))"),
         ("decimal128", "cast(level / 100 as number(12,2))"),
     ] {
         let sql =
@@ -67,6 +71,12 @@ fn query_arrow_batches(c: &mut Criterion) {
             } else if let Some(ints) = column.downcast_ref::<Int32Array>() {
                 assert_eq!(name, "int32");
                 assert_eq!(ints.value(0), (rows + 1) as i32);
+            } else if let Some(ints) = column.downcast_ref::<Int64Array>() {
+                assert_eq!(name, "int64");
+                assert_eq!(ints.value(0), (rows + 1) as i64);
+            } else if let Some(raw) = column.downcast_ref::<BinaryArray>() {
+                assert_eq!(name, "raw16");
+                assert_eq!(raw.value(0), ((rows + 1) as u128).to_be_bytes());
             } else {
                 assert_eq!(name, "decimal128");
                 let numbers =

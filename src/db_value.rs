@@ -168,17 +168,17 @@ impl DbValue {
             }
             constants::ORA_TYPE_NUM_DATE
             | constants::ORA_TYPE_NUM_TIMESTAMP
-            | constants::ORA_TYPE_NUM_TIMESTAMP_TZ => Ok(buf
-                .read_value::<OracleTimestamp>()?
-                .map(DbValue::Timestamp)),
-            constants::ORA_TYPE_NUM_TIMESTAMP_LTZ => {
-                if let Some(mut value) = buf.read_value::<OracleTimestamp>()? {
-                    value.adjust_timestamp_ltz_to_utc(
-                        client.db_timezone_offset()?,
-                    )?;
-                    Ok(Some(DbValue::Timestamp(value)))
-                } else {
+            | constants::ORA_TYPE_NUM_TIMESTAMP_TZ
+            | constants::ORA_TYPE_NUM_TIMESTAMP_LTZ => {
+                let bytes = buf.read_bytes_with_length()?;
+                if bytes.is_empty() {
                     Ok(None)
+                } else {
+                    Ok(Some(DbValue::Timestamp(
+                        OracleTimestamp::from_fetch_bytes(
+                            &bytes, db_type, client,
+                        )?,
+                    )))
                 }
             }
             constants::ORA_TYPE_NUM_INTERVAL_DS => Ok(buf
@@ -213,10 +213,9 @@ impl DbValue {
                     Ok(Some(DbValue::Bytes(bytes.into_owned())))
                 }
             }
-            constants::ORA_TYPE_NUM_ROWID => match buf.read_short_length()? {
-                0 => Ok(None),
-                _ => Ok(Some(DbValue::Rowid(Rowid::deserialize(buf)?))),
-            },
+            constants::ORA_TYPE_NUM_ROWID => {
+                Ok(Rowid::read_optional(buf)?.map(DbValue::Rowid))
+            }
             constants::ORA_TYPE_NUM_UROWID => {
                 if in_fetch {
                     Ok(resp.deserialize_urowid(buf)?.map(DbValue::String))
@@ -277,11 +276,8 @@ impl DbValue {
                     max_num_bytes as usize,
                 ));
             }
-        } else if db_type.ora_type_num == constants::ORA_TYPE_NUM_LONG
-            || db_type.ora_type_num == constants::ORA_TYPE_NUM_LONG_RAW
-        {
-            let _null_indicator = buf.read_sb4()?;
-            let _return_code = buf.read_ub4()?;
+        } else {
+            buf.finish_long_column(db_type.ora_type_num)?;
         }
         Ok(value)
     }
@@ -302,17 +298,6 @@ impl DbValue {
             let last_row = resp.get_last_row_fetched();
             return Ok(last_row.clone_column(column_num));
         }
-        Self::read_column(resp, buf, client, statement, metadata, in_fetch)
-    }
-
-    pub(crate) fn read_column(
-        resp: &mut Response,
-        buf: &mut ReadBuffer,
-        client: &Client,
-        statement: &CachedStatement,
-        metadata: &Metadata,
-        in_fetch: bool,
-    ) -> Result<Option<DbValue>, Error> {
         if metadata.is_array() {
             DbValue::array_from_response(
                 resp,
@@ -462,14 +447,12 @@ impl<'a> FromDbValue<'a> for f32 {
         match column_data {
             ColumnData::Borrowed(Some(DbValue::BinaryFloat(v))) => Ok(*v),
             ColumnData::Owned(Some(DbValue::BinaryFloat(v))) => Ok(v),
-            ColumnData::Borrowed(Some(DbValue::Number(v))) => v
-                .to_string()
-                .parse::<Self>()
-                .map_err(|e| Error::unexpected_error(Box::new(e))),
-            ColumnData::Owned(Some(DbValue::Number(v))) => v
-                .to_string()
-                .parse::<Self>()
-                .map_err(|e| Error::unexpected_error(Box::new(e))),
+            ColumnData::Borrowed(Some(DbValue::Number(v))) => {
+                v.as_float::<Self>()
+            }
+            ColumnData::Owned(Some(DbValue::Number(v))) => {
+                v.as_float::<Self>()
+            }
             _ => Err(Self::unsupported_conversion(column_data)),
         }
     }
@@ -480,14 +463,12 @@ impl<'a> FromDbValue<'a> for f64 {
         match column_data {
             ColumnData::Borrowed(Some(DbValue::BinaryDouble(v))) => Ok(*v),
             ColumnData::Owned(Some(DbValue::BinaryDouble(v))) => Ok(v),
-            ColumnData::Borrowed(Some(DbValue::Number(v))) => v
-                .to_string()
-                .parse::<Self>()
-                .map_err(|e| Error::unexpected_error(Box::new(e))),
-            ColumnData::Owned(Some(DbValue::Number(v))) => v
-                .to_string()
-                .parse::<Self>()
-                .map_err(|e| Error::unexpected_error(Box::new(e))),
+            ColumnData::Borrowed(Some(DbValue::Number(v))) => {
+                v.as_float::<Self>()
+            }
+            ColumnData::Owned(Some(DbValue::Number(v))) => {
+                v.as_float::<Self>()
+            }
             _ => Err(Self::unsupported_conversion(column_data)),
         }
     }
@@ -790,24 +771,8 @@ macro_rules! impl_traits_for_integers {
                     column_data: ColumnData<'a>
                 ) -> Result<Self, Error> {
                     match column_data {
-                        ColumnData::Borrowed(Some(DbValue::Number(v))) => {
-                            let str_val = v.to_string();
-                            match str_val.parse::<$t>() {
-                                Ok(num) => Ok(num),
-                                Err(_) => Err(
-                                    Self::unsupported_conversion(column_data)
-                                ),
-                            }
-                        }
-                        ColumnData::Owned(Some(DbValue::Number(v))) => {
-                            let str_val = v.to_string();
-                            match str_val.parse::<$t>() {
-                                Ok(num) => Ok(num),
-                                Err(_) => Err(
-                                    Self::unsupported_conversion(column_data)
-                                ),
-                            }
-                        }
+                        ColumnData::Borrowed(Some(DbValue::Number(v))) => Self::try_from(v),
+                        ColumnData::Owned(Some(DbValue::Number(ref v))) => Self::try_from(v),
                         _ => Err(Self::unsupported_conversion(column_data)),
                     }
                 }

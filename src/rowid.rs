@@ -43,6 +43,16 @@ pub struct Rowid {
 }
 
 impl Rowid {
+    pub(crate) fn read_optional(
+        buf: &mut ReadBuffer,
+    ) -> Result<Option<Self>, Error> {
+        if buf.read_short_length()? == 0 {
+            Ok(None)
+        } else {
+            Self::deserialize(buf).map(Some)
+        }
+    }
+
     /// Deserializes a rowid from a database response buffer.
     pub(crate) fn deserialize(buf: &mut ReadBuffer) -> Result<Self, Error> {
         let rba = buf.read_ub4()?;
