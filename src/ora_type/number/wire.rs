@@ -65,7 +65,7 @@ pub(crate) fn decimal128(
         }
         Err(_) if special(bytes) => {
             return OracleNumber::from_buf(bytes)
-                .as_decimal128(precision, scale);
+                .as_decimal::<Decimal128Type>(precision, scale);
         }
         Err(error) => return Err(error),
         _ => {}
@@ -76,7 +76,8 @@ pub(crate) fn decimal128(
     if groups.iter().any(|&g| decode_group(g, positive).is_none()) {
         return Err(Error::invalid_oracle_number(format!("{bytes:x?}")));
     }
-    OracleNumber::from_buf(bytes).as_decimal128(precision, scale)
+    OracleNumber::from_buf(bytes)
+        .as_decimal::<Decimal128Type>(precision, scale)
 }
 // A base-100 mantissa with n groups represents M * 100^(exponent + 1 - n).
 // Apply the requested scale before accumulating so a trailing pad digit
@@ -176,7 +177,7 @@ mod tests {
                         assert_eq!(
                             decimal128(&bytes, precision, scale)
                                 .map_err(|e| e.to_string()),
-                            n.as_decimal128(precision, scale)
+                            n.as_decimal::<Decimal128Type>(precision, scale)
                                 .map_err(|e| e.to_string()),
                             "{n} at ({precision},{scale})"
                         );
@@ -200,7 +201,8 @@ mod tests {
             );
             assert_eq!(
                 decimal128(bytes, 38, 0).map_err(|e| e.to_string()),
-                n.as_decimal128(38, 0).map_err(|e| e.to_string())
+                n.as_decimal::<Decimal128Type>(38, 0)
+                    .map_err(|e| e.to_string())
             );
         }
     }

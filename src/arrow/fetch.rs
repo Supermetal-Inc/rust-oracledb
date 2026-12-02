@@ -37,17 +37,16 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use arrow_array::builder::ArrayBuilder;
-
 use arrow_array::builder::{
-    BooleanBuilder, Decimal128Builder, Decimal256Builder, Float32Builder,
-    Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder,
-    TimestampMicrosecondBuilder, TimestampMillisecondBuilder,
+    ArrayBuilder, BooleanBuilder, Decimal128Builder, Decimal256Builder,
+    Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder,
+    Int64Builder, TimestampMicrosecondBuilder, TimestampMillisecondBuilder,
     TimestampNanosecondBuilder, TimestampSecondBuilder, UInt8Builder,
     UInt16Builder, UInt32Builder, UInt64Builder,
 };
 use arrow_array::types::{
-    Decimal128Type, Decimal256Type, validate_decimal_precision_and_scale,
+    BinaryType, Decimal128Type, Decimal256Type, LargeBinaryType,
+    LargeUtf8Type, Utf8Type, validate_decimal_precision_and_scale,
 };
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -65,9 +64,6 @@ use crate::response::Response;
 use crate::row::ColumnData;
 use crate::row::DbRow;
 use crate::statement::Statement;
-use arrow_array::types::{
-    BinaryType, LargeBinaryType, LargeUtf8Type, Utf8Type,
-};
 
 /// Streams query results as Arrow record batches.
 ///
@@ -88,7 +84,7 @@ pub struct ArrowBatchReader<'params> {
     params: BindParameters<'params>,
     param_index: usize,
     pending_rows: std::vec::IntoIter<DbRow>,
-    column_info: Arc<Vec<Metadata>>,
+    column_info: Vec<Metadata>,
     creator: RecordBatchCreator,
     last_row: Option<DbRow>,
     end_of_fetch: bool,
@@ -179,23 +175,19 @@ impl<'params> ArrowBatchReader<'params> {
     ) -> Result<Self, Error> {
         let response =
             statement.get_execute_response(params.slice(0, 1), false)?;
-        let column_info = Arc::new(statement.out_metadata().to_vec());
-        let schema = if let Some(schema) =
-            statement.options().requested_schema()
-        {
-            if schema.fields().len() != column_info.len() {
-                return Err(Error::wrong_arrow_schema_length(
-                    schema.fields().len(),
-                    column_info.len(),
-                ));
-            }
-            for (column, field) in column_info.iter().zip(schema.fields()) {
-                validate_fetch_type(column, field)?;
-            }
-            schema.clone()
-        } else {
-            Arc::new(default_schema(&column_info)?)
-        };
+        let column_info = statement.out_metadata().to_vec();
+        let schema =
+            if let Some(schema) = statement.options().requested_schema() {
+                if schema.fields().len() != column_info.len() {
+                    return Err(Error::wrong_arrow_schema_length(
+                        schema.fields().len(),
+                        column_info.len(),
+                    ));
+                }
+                schema.clone()
+            } else {
+                Arc::new(default_schema(&column_info)?)
+            };
         let creator = RecordBatchCreator::new(schema, &column_info)?;
         let mut reader = Self {
             statement,
@@ -325,63 +317,6 @@ fn default_type(col: &Metadata) -> Result<DataType, Error> {
     }
 }
 
-/// Validates that an Oracle result column supports the requested Arrow type.
-fn validate_fetch_type(column: &Metadata, field: &Field) -> Result<(), Error> {
-    let data_type = field.data_type();
-    if let DataType::Decimal128(precision, scale) = data_type {
-        validate_decimal_precision_and_scale::<Decimal128Type>(
-            *precision, *scale,
-        )?;
-    }
-    if let DataType::Decimal256(precision, scale) = data_type {
-        validate_decimal_precision_and_scale::<Decimal256Type>(
-            *precision, *scale,
-        )?;
-    }
-    let db_type = column.db_type();
-    let is_compatible = if db_type == crate::DB_TYPE_NUMBER {
-        matches!(
-            data_type,
-            DataType::Decimal128(_, _)
-                | DataType::Decimal256(_, _)
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-                | DataType::Utf8
-                | DataType::LargeUtf8
-        )
-    } else if db_type.is_binary_type() {
-        matches!(data_type, DataType::Binary | DataType::LargeBinary)
-    } else if db_type == crate::DB_TYPE_BOOLEAN {
-        matches!(data_type, DataType::Boolean)
-    } else if db_type.is_date_type() {
-        matches!(data_type, DataType::Timestamp(_, _))
-    } else if db_type.is_string_type() {
-        matches!(data_type, DataType::Utf8 | DataType::LargeUtf8)
-    } else if db_type == crate::DB_TYPE_BINARY_FLOAT {
-        matches!(data_type, DataType::Float32)
-    } else if db_type == crate::DB_TYPE_BINARY_DOUBLE {
-        matches!(data_type, DataType::Float64)
-    } else {
-        false
-    };
-    if is_compatible {
-        Ok(())
-    } else {
-        Err(Error::unsupported_conversion(
-            &format!("{} column {}", column.data_type(), field.name()),
-            &data_type.to_string(),
-        ))
-    }
-}
-
 pub(super) trait ColumnWriter: Send + Sync {
     fn append_bytes(
         &mut self,
@@ -436,11 +371,29 @@ where
 }
 
 fn column_writer(
-    data_type: &DataType,
+    field: &Field,
     column: &Metadata,
 ) -> Result<Box<dyn ColumnWriter>, Error> {
+    let data_type = field.data_type();
+    if let DataType::Decimal128(precision, scale) = data_type {
+        validate_decimal_precision_and_scale::<Decimal128Type>(
+            *precision, *scale,
+        )?;
+    }
+    if let DataType::Decimal256(precision, scale) = data_type {
+        validate_decimal_precision_and_scale::<Decimal256Type>(
+            *precision, *scale,
+        )?;
+    }
     let db = column.db_type();
+    let is_number = db == crate::DB_TYPE_NUMBER;
+    let is_text = db.is_string_type() || is_number;
     macro_rules! scalar {
+        ($builder:ty, $decode:expr) => {
+            scalar!($builder, $decode, |v: ColumnData<'_>| {
+                Option::from_db_value(v)
+            })
+        };
         ($builder:ty, $decode:expr, $stage:expr) => {
             Box::new(ScalarWriter {
                 builder: <$builder>::with_capacity(0)
@@ -453,68 +406,77 @@ fn column_writer(
         };
     }
     macro_rules! integer {
-        ($b:ty, $n:ty) => {
-            scalar!(
-                $b,
-                |bytes: &[u8], _: &Client| number::integer::<$n>(bytes),
-                |v: ColumnData<'_>| Option::<$n>::from_db_value(v)
-            )
+        ($b:ty) => {
+            scalar!($b, |bytes: &[u8], _: &Client| number::integer(bytes))
         };
     }
     macro_rules! float {
         ($b:ty, $n:ty) => {
-            scalar!(
-                $b,
-                move |bytes: &[u8], _: &Client| if db == crate::DB_TYPE_NUMBER
-                {
-                    OracleNumber::from_buf(bytes).as_float::<$n>()
-                } else {
-                    Ok(<$n>::from_buf(bytes))
-                },
-                |v: ColumnData<'_>| Option::<$n>::from_db_value(v)
-            )
+            scalar!($b, move |bytes: &[u8], _: &Client| if is_number {
+                OracleNumber::from_buf(bytes).as_float::<$n>()
+            } else {
+                Ok(<$n>::from_buf(bytes))
+            })
         };
     }
     Ok(match *data_type {
-        DataType::Utf8 => Box::new(BytesWriter::<Utf8Type>::new(db)),
-        DataType::LargeUtf8 => Box::new(BytesWriter::<LargeUtf8Type>::new(db)),
-        DataType::Binary => Box::new(BytesWriter::<BinaryType>::new(db)),
-        DataType::LargeBinary => {
+        DataType::Utf8 if is_text => {
+            Box::new(BytesWriter::<Utf8Type>::new(db))
+        }
+        DataType::LargeUtf8 if is_text => {
+            Box::new(BytesWriter::<LargeUtf8Type>::new(db))
+        }
+        DataType::Binary if db.is_binary_type() => {
+            Box::new(BytesWriter::<BinaryType>::new(db))
+        }
+        DataType::LargeBinary if db.is_binary_type() => {
             Box::new(BytesWriter::<LargeBinaryType>::new(db))
         }
-        DataType::Boolean => Box::new(ScalarWriter {
-            builder: BooleanBuilder::with_capacity(0),
-            previous: None,
-            decode: |bytes: &[u8], _: &Client| Ok(bool::from_buf(bytes)),
-            staged: |v: ColumnData<'_>| Option::<bool>::from_db_value(v),
-            push: BooleanBuilder::append_option,
-        }),
-        DataType::Int8 => integer!(Int8Builder, i8),
-        DataType::Int16 => integer!(Int16Builder, i16),
-        DataType::Int32 => integer!(Int32Builder, i32),
-        DataType::Int64 => integer!(Int64Builder, i64),
-        DataType::UInt8 => integer!(UInt8Builder, u8),
-        DataType::UInt16 => integer!(UInt16Builder, u16),
-        DataType::UInt32 => integer!(UInt32Builder, u32),
-        DataType::UInt64 => integer!(UInt64Builder, u64),
-        DataType::Float32 => float!(Float32Builder, f32),
-        DataType::Float64 => float!(Float64Builder, f64),
-        DataType::Decimal128(p, s) => scalar!(
+        DataType::Boolean if db == crate::DB_TYPE_BOOLEAN => {
+            Box::new(ScalarWriter {
+                builder: BooleanBuilder::with_capacity(0),
+                previous: None,
+                decode: |bytes: &[u8], _: &Client| Ok(bool::from_buf(bytes)),
+                staged: |v: ColumnData<'_>| Option::<bool>::from_db_value(v),
+                push: BooleanBuilder::append_option,
+            })
+        }
+        DataType::Int8 if is_number => integer!(Int8Builder),
+        DataType::Int16 if is_number => integer!(Int16Builder),
+        DataType::Int32 if is_number => integer!(Int32Builder),
+        DataType::Int64 if is_number => integer!(Int64Builder),
+        DataType::UInt8 if is_number => integer!(UInt8Builder),
+        DataType::UInt16 if is_number => integer!(UInt16Builder),
+        DataType::UInt32 if is_number => integer!(UInt32Builder),
+        DataType::UInt64 if is_number => integer!(UInt64Builder),
+        DataType::Float32
+            if is_number || db == crate::DB_TYPE_BINARY_FLOAT =>
+        {
+            float!(Float32Builder, f32)
+        }
+        DataType::Float64
+            if is_number || db == crate::DB_TYPE_BINARY_DOUBLE =>
+        {
+            float!(Float64Builder, f64)
+        }
+        DataType::Decimal128(p, s) if is_number => scalar!(
             Decimal128Builder,
             move |bytes: &[u8], _: &Client| number::decimal128(bytes, p, s),
             move |v: ColumnData<'_>| Option::<OracleNumber>::from_db_value(v)?
-                .map(|n| n.as_decimal128(p, s))
+                .map(|n| n.as_decimal::<Decimal128Type>(p, s))
                 .transpose()
         ),
-        DataType::Decimal256(p, s) => scalar!(
+        DataType::Decimal256(p, s) if is_number => scalar!(
             Decimal256Builder,
-            move |bytes: &[u8], _: &Client| OracleNumber::from_buf(bytes)
-                .as_decimal256(p, s),
+            move |bytes: &[u8], _: &Client| {
+                OracleNumber::from_buf(bytes)
+                    .as_decimal::<Decimal256Type>(p, s)
+            },
             move |v: ColumnData<'_>| Option::<OracleNumber>::from_db_value(v)?
-                .map(|n| n.as_decimal256(p, s))
+                .map(|n| n.as_decimal::<Decimal256Type>(p, s))
                 .transpose()
         ),
-        DataType::Timestamp(unit, _) => {
+        DataType::Timestamp(unit, _) if db.is_date_type() => {
             let decode = move |bytes: &[u8], client: &Client| {
                 OracleTimestamp::from_fetch_bytes(bytes, db, client)?
                     .to_timestamp(unit)
@@ -539,7 +501,12 @@ fn column_writer(
                 }
             }
         }
-        _ => return Err(Error::unsupported_arrow_type(data_type.to_string())),
+        _ => {
+            return Err(Error::unsupported_conversion(
+                &format!("{} column {}", column.data_type(), field.name()),
+                &data_type.to_string(),
+            ));
+        }
     })
 }
 
@@ -553,17 +520,27 @@ pub(crate) struct RecordBatchCreator {
 }
 
 impl RecordBatchCreator {
-    pub(crate) fn prepare_fetch(&mut self, columns: &[Metadata]) {
-        self.simple_framing = columns.iter().all(|m| {
-            !m.is_null_by_describe()
-                && !matches!(
+    /// Selects the cell framing for this fetch. Deferred values and arrays
+    /// require the row decoder to complete the response.
+    pub(crate) fn prepare_fetch(&mut self, columns: &[Metadata]) -> bool {
+        self.simple_framing = true;
+        for m in columns {
+            if m.should_defer_value() || m.is_array() {
+                return false;
+            }
+            if m.is_null_by_describe()
+                || matches!(
                     m.db_type().ora_type_num,
                     constants::ORA_TYPE_NUM_ROWID
                         | constants::ORA_TYPE_NUM_UROWID
                         | constants::ORA_TYPE_NUM_LONG
                         | constants::ORA_TYPE_NUM_LONG_RAW
                 )
-        });
+            {
+                self.simple_framing = false;
+            }
+        }
+        true
     }
 
     pub(crate) fn decode_row(
@@ -605,17 +582,15 @@ impl RecordBatchCreator {
                 continue;
             }
             let typ = metadata.db_type().ora_type_num;
-            let bytes = if SIMPLE {
-                buf.read_bytes_with_length()?
-            } else if metadata.is_null_by_describe() {
+            let bytes = if !SIMPLE && metadata.is_null_by_describe() {
                 Cow::Borrowed(&[][..])
-            } else if typ == constants::ORA_TYPE_NUM_ROWID {
+            } else if !SIMPLE && typ == constants::ORA_TYPE_NUM_ROWID {
                 Cow::Owned(
                     crate::rowid::Rowid::read_optional(buf)?
                         .map(|r| r.to_string().into_bytes())
                         .unwrap_or_default(),
                 )
-            } else if typ == constants::ORA_TYPE_NUM_UROWID {
+            } else if !SIMPLE && typ == constants::ORA_TYPE_NUM_UROWID {
                 Cow::Owned(
                     resp.deserialize_urowid(buf)?
                         .unwrap_or_default()
@@ -664,7 +639,7 @@ impl RecordBatchCreator {
             .fields()
             .iter()
             .zip(columns)
-            .map(|(f, col)| column_writer(f.data_type(), col))
+            .map(|(f, col)| column_writer(f, col))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             schema,

@@ -962,14 +962,10 @@ impl Client {
         // Partial-packet replay and deferred locator/object finalization use staged rows.
         if !self.supports_end_of_response()
             || statement.sql().is_empty()
-            || statement
-                .out_metadata()
-                .iter()
-                .any(|m| m.should_defer_value() || m.is_array())
+            || !writer.prepare_fetch(statement.out_metadata())
         {
             return self.fetch(statement, client_ref, last_row);
         }
-        writer.prepare_fetch(statement.out_metadata());
         let mut message = FetchMessage::new(statement, None);
         message.arrow = Some((writer, limit));
         self.process_message(&mut message)

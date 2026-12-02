@@ -64,109 +64,47 @@ impl OracleNumber {
             .map_err(|e| Error::unexpected_error(Box::new(e)))
     }
 
-    /// Converts an OracleNumber to the i128 value expected for Arrow
-    /// Decimal128 that fits within the specified precision and scale.
+    /// Returns the exact coefficient at the requested Arrow precision and scale.
     #[cfg(feature = "arrow")]
-    pub(crate) fn as_decimal128(
+    pub(crate) fn as_decimal<D: DecimalType>(
         &self,
         precision: u8,
         scale: i8,
-    ) -> Result<i128, Error> {
-        // zero can be represented at any scale
+    ) -> Result<D::Native, Error> {
+        use arrow_array::ArrowNativeTypeOp;
+        use arrow_buffer::ArrowNativeType;
+
         if self.num_digits == 0 && self.decimal_point_index == 0 {
-            return Ok(0);
+            return Ok(D::Native::ZERO);
         }
-
-        // the precision of the number cannot exceed the requested precision
-        if self.num_digits > precision {
-            return Err(Error::cannot_convert_to_arrow_decimal(
+        let source_scale =
+            i16::from(self.num_digits) - self.decimal_point_index;
+        let padding = i16::from(scale) - source_scale;
+        let out_of_range = || {
+            Error::cannot_convert_to_arrow_decimal(
                 self.to_string(),
                 precision,
                 scale,
-            ));
+            )
+        };
+        if self.num_digits > precision || padding < 0 {
+            return Err(out_of_range());
         }
-
-        // the scale of the number cannot exceed the requested scale
-        let num_scale = i16::from(self.num_digits) - self.decimal_point_index;
-        let num_zeros_to_add = i16::from(scale) - num_scale;
-        if num_zeros_to_add < 0 {
-            return Err(Error::cannot_convert_to_arrow_decimal(
-                self.to_string(),
-                precision,
-                scale,
-            ));
+        let ten = D::Native::usize_as(10);
+        let mut value = D::Native::ZERO;
+        for &digit in &self.digits[..usize::from(self.num_digits)] {
+            value = value
+                .mul_wrapping(ten)
+                .add_wrapping(D::Native::usize_as(usize::from(digit)));
         }
-
-        // add each of the digits to the result
-        let mut result: i128 = 0;
-        for i in 0..self.num_digits {
-            result = result.wrapping_mul(10);
-            result = result.wrapping_add(self.digits[i as usize].into());
+        if padding > 0 {
+            value = ten
+                .pow_checked(padding as u32)
+                .and_then(|factor| value.mul_checked(factor))
+                .map_err(|_| out_of_range())?;
         }
-
-        // add any trailing zeros that are required
-        if num_zeros_to_add > 0 {
-            result = 10_i128
-                .checked_pow(num_zeros_to_add.try_into().unwrap())
-                .and_then(|factor| result.checked_mul(factor))
-                .ok_or_else(|| {
-                    Error::cannot_convert_to_arrow_decimal(
-                        self.to_string(),
-                        precision,
-                        scale,
-                    )
-                })?;
-        }
-
-        // validate precision and scale
-        arrow_array::types::Decimal128Type::validate_decimal_precision(
-            result, precision, scale,
-        )?;
-
-        if self.is_positive { Ok(result) } else { Ok(-result) }
-    }
-
-    /// Converts an OracleNumber to the integer coefficient expected for Arrow
-    /// Decimal256 with the specified precision and scale.
-    #[cfg(feature = "arrow")]
-    pub(crate) fn as_decimal256(
-        &self,
-        precision: u8,
-        scale: i8,
-    ) -> Result<Decimal256Value, Error> {
-        if self.num_digits == 0 && self.decimal_point_index == 0 {
-            return Ok(Decimal256Value::default());
-        }
-        let num_scale = i16::from(self.num_digits) - self.decimal_point_index;
-        let num_zeros_to_add = i16::from(scale) - num_scale;
-        if self.num_digits > precision || num_zeros_to_add < 0 {
-            return Err(Error::cannot_convert_to_arrow_decimal(
-                self.to_string(),
-                precision,
-                scale,
-            ));
-        }
-        let ten = Decimal256Value::from_i128(10);
-        let mut result = Decimal256Value::default();
-        for digit in &self.digits[..usize::from(self.num_digits)] {
-            result = result
-                .wrapping_mul(ten)
-                .wrapping_add(Decimal256Value::from_i128(i128::from(*digit)));
-        }
-        if num_zeros_to_add > 0 {
-            result = ten
-                .checked_pow(num_zeros_to_add.try_into().unwrap())
-                .and_then(|factor| result.checked_mul(factor))
-                .ok_or_else(|| {
-                    Error::cannot_convert_to_arrow_decimal(
-                        self.to_string(),
-                        precision,
-                        scale,
-                    )
-                })?;
-        }
-        Decimal256Type::validate_decimal_precision(result, precision, scale)?;
-        if self.is_positive { Ok(result) } else { Ok(-result) }
+        D::validate_decimal_precision(value, precision, scale)?;
+        Ok(if self.is_positive { value } else { value.neg_wrapping() })
     }
 
     /// Converts an Arrow Decimal256 value to an Oracle NUMBER using exact
