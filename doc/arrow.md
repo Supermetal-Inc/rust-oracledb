@@ -293,5 +293,7 @@ representation. Values that cannot be represented return an error.
 With the example connection variables `RSO_EXAMPLES_CONNECT_STRING`,
 `RSO_EXAMPLES_MAIN_USER`, and `RSO_EXAMPLES_MAIN_PASSWORD` set, run
 `cargo bench --features arrow --bench query_arrow_batches`.
-The benchmark measures rows per second for text, binary, integer, and fixed-scale decimal queries
-against `DUAL` and requires no fixture tables.
+The benchmark streams 8,192 rows per query from `DUAL` in 1,024-row batches.
+It covers text (including national-character conversion), RAW, integer, decimal,
+float, Boolean, temporal, and row-ID results. Requested-schema cases include unsigned
+integers, NUMBER as floating point or text, and Decimal256.
