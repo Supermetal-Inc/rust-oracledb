@@ -748,12 +748,15 @@ impl Client {
         address: &Address,
         description: &Description,
     ) -> Result<(), Error> {
-        let stream =
-            if let Some(timeout) = self.config.transport_connect_timeout() {
-                TcpStream::connect_timeout(&sock_addr, timeout)?
-            } else {
-                TcpStream::connect(sock_addr)?
-            };
+        let timeout = description.transport_connect_timeout(&self.config);
+        let connect_tcp = |ip: SocketAddr| {
+            match timeout {
+                Some(timeout) => TcpStream::connect_timeout(&ip, timeout),
+                None => TcpStream::connect(ip),
+            }
+            .map_err(Error::from)
+        };
+        let stream = connect_tcp(sock_addr)?;
         self.transport.connect(stream, address, &self.config)?;
         self.transport.set_max_packet_size(description.sdu() as usize);
         let mut address = address.clone();
@@ -771,8 +774,7 @@ impl Client {
                 {
                     address = parse_redirect_data(before)?;
                     connect_data = after.to_string();
-                    let new_stream =
-                        TcpStream::connect((address.host(), address.port()))?;
+                    let new_stream = address.try_connect(connect_tcp)?;
                     self.transport.connect(
                         new_stream,
                         &address,

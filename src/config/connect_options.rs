@@ -100,6 +100,21 @@ impl Address {
         Ok(())
     }
 
+    /// Tries each resolved IP until the connection attempt succeeds.
+    pub(crate) fn try_connect<T>(
+        &self,
+        mut attempt: impl FnMut(SocketAddr) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut last_error = None;
+        for addr in (self.host(), self.port()).to_socket_addrs()? {
+            match attempt(addr) {
+                Ok(value) => return Ok(value),
+                Err(err) => last_error = Some(err),
+            }
+        }
+        Err(last_error.unwrap_or_else(Error::unexpected_result))
+    }
+
     /// Returns the host to use. If a host was not specified, it defaults to
     /// "localhost".
     pub(crate) fn host(&self) -> &str {
@@ -282,6 +297,16 @@ pub(crate) struct Description {
 }
 
 impl Description {
+    /// A descriptor timeout overrides the default. Zero disables the timeout.
+    pub(crate) fn transport_connect_timeout(
+        &self,
+        config: &Config,
+    ) -> Option<Duration> {
+        self.transport_connect_timeout
+            .or(config.transport_connect_timeout())
+            .filter(|duration| !duration.is_zero())
+    }
+
     /// Builds the CID segment of a full descriptor.
     fn build_cid_segment(&self, config: &Config) -> String {
         format!(
@@ -781,51 +806,20 @@ impl DescriptionList {
     }
 }
 
-pub(crate) struct AddressOption {
-    address: Address,
-    sock_addr: SocketAddr,
-}
-
-impl AddressOption {
-    /// Attemps to establish a connection to the database using the given
-    /// socket address.
-    fn connect(
-        &self,
-        client: &mut Client,
-        description_option: &DescriptionOption,
-    ) -> Result<(), Error> {
-        client.connect_phase_one(
-            self.sock_addr,
-            &description_option.connect_data,
-            &self.address,
-            &description_option.description,
-        )
-    }
-
-    /// Creates a new address option for the specified socket address and
-    /// returns it.
-    fn new(address: Address, sock_addr: SocketAddr) -> AddressOption {
-        AddressOption { address, sock_addr }
-    }
-}
-
 pub(crate) struct DescriptionOption {
     description: Description,
     connect_data: String,
-    address_options: Vec<AddressOption>,
+    addresses: Vec<Address>,
 }
 
 impl DescriptionOption {
-    /// Creates a new description option for the description. Each of the host
-    /// names in the addresses associated with the description are resolved and
-    /// stored as separate address options.
+    /// Selects the addresses to try for this description.
     fn new(
         description: Description,
         config: &Config,
     ) -> Result<DescriptionOption, Error> {
-        let requires_tcps = config.get_auth_type().requires_tcps();
         let connect_data = description.build_connect_data(config);
-        let mut address_options = Vec::<AddressOption>::new();
+        let mut addresses = Vec::new();
         let address_lists = calc_active_children(
             &description.address_lists,
             description.source_route(),
@@ -833,41 +827,42 @@ impl DescriptionOption {
             description.load_balance(),
         );
         for address_list in address_lists {
-            let addresses = calc_active_children(
+            addresses.extend(calc_active_children(
                 &address_list.addresses,
                 address_list.source_route(),
                 address_list.failover(),
                 address_list.load_balance(),
-            );
-            for address in addresses {
-                if address.protocol() != "tcps" && requires_tcps {
-                    return Err(Error::auth_requires_tcps());
-                }
-                let addrs_iter =
-                    (address.host(), address.port()).to_socket_addrs()?;
-                for addr in addrs_iter {
-                    address_options
-                        .push(AddressOption::new(address.clone(), addr));
-                }
-            }
+            ));
         }
-        Ok(DescriptionOption { description, connect_data, address_options })
+        if config.get_auth_type().requires_tcps()
+            && addresses.iter().any(|address| address.protocol() != "tcps")
+        {
+            return Err(Error::auth_requires_tcps());
+        }
+        Ok(DescriptionOption { description, connect_data, addresses })
     }
 
     /// Attempts to establish a connection to the database using the
     /// information found in the option.
     pub(crate) fn connect(&self, client: &mut Client) -> Result<(), Error> {
-        let num_attempts = self.description.retry_count() + 1;
-        let retry_delay = self.description.retry_delay();
         let mut result = Err(Error::unexpected_result());
-        for _ in 0..num_attempts {
-            for option in self.address_options.iter() {
-                result = option.connect(client, self);
+        for attempt in 0..=self.description.retry_count() {
+            if attempt > 0 {
+                thread::sleep(self.description.retry_delay());
+            }
+            for address in &self.addresses {
+                result = address.try_connect(|ip| {
+                    client.connect_phase_one(
+                        ip,
+                        &self.connect_data,
+                        address,
+                        &self.description,
+                    )
+                });
                 if result.is_ok() {
                     return result;
                 }
             }
-            thread::sleep(retry_delay);
         }
         result
     }
@@ -916,5 +911,43 @@ where
     // without failover or load balance, just the first child is active
     } else {
         children[..1].to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_addresses_without_resolving_standby() -> Result<(), Error> {
+        let config = Config::default().set_connect_string(
+            "(DESCRIPTION=(ADDRESS_LIST=(LOAD_BALANCE=OFF)(FAILOVER=ON)\
+             (ADDRESS=(HOST=127.0.0.1))(ADDRESS=(HOST=standby.invalid.))))",
+        )?;
+        let options = config.get_options()?;
+        let hosts: Vec<_> =
+            options[0].addresses.iter().map(Address::host).collect();
+        assert_eq!(hosts, ["127.0.0.1", "standby.invalid."]);
+        Ok(())
+    }
+
+    #[test]
+    fn description_overrides_default_transport_timeout() {
+        let default = Duration::from_secs(3);
+        let configured = Duration::from_millis(100);
+        let config =
+            Config::default().set_transport_connect_timeout(Some(default));
+        let mut description = Description::new();
+        for (setting, expected) in [
+            (None, Some(default)),
+            (Some(configured), Some(configured)),
+            (Some(Duration::ZERO), None),
+        ] {
+            description.transport_connect_timeout = setting;
+            assert_eq!(
+                description.transport_connect_timeout(&config),
+                expected
+            );
+        }
     }
 }
