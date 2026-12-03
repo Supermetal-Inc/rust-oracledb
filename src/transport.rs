@@ -38,7 +38,7 @@ use std::os::windows::io::AsRawSocket;
 use std::cmp::min;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::path::Path;
@@ -68,11 +68,32 @@ enum LowLevelTransport {
 }
 
 impl LowLevelTransport {
+    // Once the socket is gone, returning the connection to its pool must fail.
+    fn socket_io<T>(
+        socket: &mut Option<Self>,
+        operation: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> Result<T, Error> {
+        let stream = socket.as_mut().ok_or_else(Error::not_connected)?;
+        operation(stream).map_err(|err| {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::UnexpectedEof
+            ) {
+                *socket = None;
+            }
+            err.into()
+        })
+    }
+
     /// Flushes all data to the low level transport.
-    fn flush(&mut self) -> Result<(), Error> {
+    fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Tcp(s) => Ok(s.flush()?),
-            Self::Tls(s) => Ok(s.flush()?),
+            Self::Tcp(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
         }
     }
 
@@ -128,10 +149,10 @@ impl LowLevelTransport {
 
     /// Reads bytes from the low level transport and returns the number of
     /// bytes read.
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Tcp(s) => Ok(s.read(buf)?),
-            Self::Tls(s) => Ok(s.read(buf)?),
+            Self::Tcp(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
         }
     }
 
@@ -163,10 +184,10 @@ impl LowLevelTransport {
     }
 
     /// Writes bytes to the low level transport.
-    fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         match self {
-            Self::Tcp(s) => Ok(s.write_all(data)?),
-            Self::Tls(s) => Ok(s.write_all(data)?),
+            Self::Tcp(s) => s.write_all(data),
+            Self::Tls(s) => s.write_all(data),
         }
     }
 }
@@ -300,11 +321,10 @@ impl Transport {
     /// number of bytes read is returned.
     fn read_packet(&mut self) -> Result<(), Error> {
         let buf = &mut self.read_buf[self.available_bytes..];
-        let num_bytes = self
-            .low_level_transport
-            .as_mut()
-            .ok_or_else(Error::not_connected)
-            .and_then(|t| t.read(buf))?;
+        let num_bytes = LowLevelTransport::socket_io(
+            &mut self.low_level_transport,
+            |t| t.read(buf),
+        )?;
         if num_bytes == 0 {
             self.low_level_transport = None;
             Err(Error::dead_connection())
@@ -316,19 +336,15 @@ impl Transport {
 
     /// Writes a packet to the stream, if the stream is currently connected.
     fn write_packet(&mut self) -> Result<(), Error> {
-        if self.low_level_transport.is_none() {
-            return Err(Error::not_connected());
-        }
         let data = &self.write_buf[..];
         if self.print_packets {
             self.op_num += 1;
             let header = self.get_op_header("Sending packet");
             print_packet(&header, data);
         }
-        if let Some(t) = self.low_level_transport.as_mut() {
-            t.write_all(data)?;
-        }
-        Ok(())
+        LowLevelTransport::socket_io(&mut self.low_level_transport, |t| {
+            t.write_all(data)
+        })
     }
 
     pub(crate) fn cancellation_handle(
@@ -502,10 +518,10 @@ impl Transport {
                 break;
             }
         }
-        self.low_level_transport
-            .as_mut()
-            .ok_or_else(Error::not_connected)
-            .and_then(|t| t.flush())
+        LowLevelTransport::socket_io(
+            &mut self.low_level_transport,
+            LowLevelTransport::flush,
+        )
     }
 
     /// Sets the maximum packet size for the transport since it may vary for
@@ -651,5 +667,30 @@ impl rustls::client::ResolvesClientCert for CustomClientCertResolver {
 
     fn has_certs(&self) -> bool {
         self.key.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+    use std::net::{Shutdown, TcpListener};
+
+    #[test]
+    fn failed_packet_write_disconnects_the_transport() -> Result<(), Error> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let socket = TcpStream::connect(listener.local_addr()?)?;
+        let _peer = listener.accept()?;
+        socket.shutdown(Shutdown::Write)?;
+
+        let mut transport = Transport::new();
+        transport.low_level_transport = Some(LowLevelTransport::Tcp(socket));
+        transport.write_buf.push(1);
+        assert!(matches!(
+            transport.write_packet().unwrap_err().kind(),
+            ErrorKind::StreamOperation
+        ));
+        assert!(transport.low_level_transport.is_none());
+        Ok(())
     }
 }
