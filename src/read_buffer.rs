@@ -39,6 +39,20 @@ pub(crate) struct ReadBuffer {
 }
 
 impl ReadBuffer {
+    pub(crate) fn finish_long_column(
+        &mut self,
+        typ: u16,
+    ) -> Result<(), Error> {
+        if matches!(
+            typ,
+            constants::ORA_TYPE_NUM_LONG | constants::ORA_TYPE_NUM_LONG_RAW
+        ) {
+            let _null_indicator = self.read_sb4()?;
+            let _return_code = self.read_ub4()?;
+        }
+        Ok(())
+    }
+
     /// Internal method returning a tuple providing an integer buffer and sign.
     fn get_integer_buf_and_sign(
         &mut self,

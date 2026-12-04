@@ -178,6 +178,15 @@ pub enum ColumnData<'a> {
     Owned(Option<DbValue>),
 }
 
+impl ColumnData<'_> {
+    pub(crate) fn as_value(&self) -> Option<&DbValue> {
+        match self {
+            Self::Borrowed(value) => value.as_ref(),
+            Self::Owned(value) => value.as_ref(),
+        }
+    }
+}
+
 pub struct Row {
     column_info: Arc<Vec<Metadata>>,
     column_values: DbRow,

@@ -307,14 +307,15 @@ fn test_3205(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
         common::create_table(&conn, "test_3205_long", "id number, c long")?;
     let _bytes_guard =
         common::create_table(&conn, "test_3205_raw", "id number, c long raw")?;
-    let text = "arrow long value".to_string();
-    let bytes = b"arrow long raw value".to_vec();
+    let text = "arrow long value".repeat(128);
+    let bytes = b"arrow long raw value".repeat(128);
     conn.execute("insert into test_3205_long values (:1, :2)", &[&1, &text])?;
     conn.execute("insert into test_3205_raw values (:1, :2)", &[&1, &bytes])?;
-    let text_batch = conn.query_arrow(
-        "select c from test_3205_long",
-        oracledb::BindParameters::default(),
-    )?;
+    let text_batch = conn
+        .statement("select c, id from test_3205_long")?
+        .prefetch_rows(0)
+        .build()?
+        .query_arrow(oracledb::BindParameters::default())?;
     assert_eq!(text_batch.schema().field(0).data_type(), &DataType::LargeUtf8);
     assert_eq!(
         text_batch
@@ -325,10 +326,11 @@ fn test_3205(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
             .value(0),
         text
     );
-    let bytes_batch = conn.query_arrow(
-        "select c from test_3205_raw",
-        oracledb::BindParameters::default(),
-    )?;
+    let bytes_batch = conn
+        .statement("select c, id from test_3205_raw")?
+        .prefetch_rows(0)
+        .build()?
+        .query_arrow(oracledb::BindParameters::default())?;
     assert_eq!(
         bytes_batch.schema().field(0).data_type(),
         &DataType::LargeBinary
@@ -451,6 +453,12 @@ fn test_3206(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
     Some("-99999999999999999999999999999999999999"),
     Some("-99999999999999999999999999999999999999")
 )]
+#[case::maximum_precision_odd_scale(
+    38,
+    1,
+    Some("9999999999999999999999999999999999999.9"),
+    Some("99999999999999999999999999999999999999")
+)]
 #[case::maximum_positive_scale(
     38,
     38,
@@ -490,8 +498,11 @@ fn test_3208(
         select cast(to_number(:1) as number({precision}, {scale})) from dual
         "#
     );
-    let batch =
-        conn.query_arrow(&sql, oracledb::BindParameters::Slice(&[&[&input]]))?;
+    let batch = conn
+        .statement(&sql)?
+        .prefetch_rows(0)
+        .build()?
+        .query_arrow(oracledb::BindParameters::Slice(&[&[&input]]))?;
     assert_eq!(batch.num_rows(), 1);
     assert_eq!(
         batch.schema().field(0).data_type(),
@@ -701,5 +712,105 @@ fn test_3216(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
             .value(0),
         expected_ltz.timestamp_micros()
     );
+    Ok(())
+}
+
+#[rstest]
+#[case(3, 7)]
+#[case(7, 3)]
+fn test_3217_repeated_and_null_columns_across_fetches(
+    conn: oracledb::Connection,
+    #[case] fetch_size: u32,
+    #[case] batch_size: usize,
+) -> Result<(), oracledb::Error> {
+    let reader = conn
+        .statement(
+            "select cast(level as number(9)), \
+         case when level <= 9 or level >= 15 then 'same' end \
+         from dual connect by level <= 21 order by 1",
+        )?
+        .prefetch_rows(0)
+        .fetch_array_size(fetch_size)
+        .arrow_batch_size(batch_size)
+        .build()?
+        .query_arrow_batches(oracledb::BindParameters::default())?;
+    let mut next_id = 1;
+    for batch in reader {
+        let batch = batch?;
+        assert_eq!(batch.num_rows(), batch_size);
+        let ids =
+            batch.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        let texts =
+            batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+        for (id, text) in ids.iter().zip(texts.iter()) {
+            assert_eq!(id, Some(next_id));
+            assert_eq!(text, (!(10..15).contains(&next_id)).then_some("same"));
+            next_id += 1;
+        }
+    }
+    assert_eq!(next_id, 22);
+    Ok(())
+}
+
+#[rstest]
+fn test_3218_error_after_a_complete_batch_in_one_fetch(
+    conn: oracledb::Connection,
+) -> Result<(), oracledb::Error> {
+    let schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("N", DataType::Int8, false),
+    ]));
+    let mut reader = conn
+        .statement("select 124 + level from dual connect by level <= 8")?
+        .prefetch_rows(0)
+        .fetch_array_size(8)
+        .arrow_batch_size(2)
+        .with_requested_schema(schema)
+        .build()?
+        .query_arrow_batches(oracledb::BindParameters::default())?;
+    let first = reader.next().unwrap()?;
+    assert_eq!(
+        first.column(0).as_any().downcast_ref::<Int8Array>().unwrap().values(),
+        &[125, 126]
+    );
+    assert!(reader.next().unwrap().is_err());
+    assert!(reader.next().is_none());
+    drop(reader);
+    assert_eq!(conn.query_row("select 1 from dual", &[])?.get::<i32>(0)?, 1);
+    Ok(())
+}
+
+#[rstest]
+#[case("test_arrow_heap_id", "")]
+#[case("test_arrow_iot_id", "organization index")]
+fn direct_rowids_match_row_api(
+    conn: oracledb::Connection,
+    #[case] table: &str,
+    #[case] options: &str,
+) -> Result<(), oracledb::Error> {
+    let _guard = common::create_table_with_options(
+        &conn,
+        table,
+        "id number primary key",
+        options,
+    )?;
+    conn.execute(
+        &format!(
+            "insert into {table} select level from dual connect by level <= 4"
+        ),
+        &[],
+    )?;
+    let sql = format!("select rowid, id from {table} order by id");
+    let expected = conn
+        .query(&sql, &[])?
+        .map(|row| row?.get::<String>(0))
+        .collect::<Result<Vec<_>, _>>()?;
+    let batch = conn
+        .statement(&sql)?
+        .prefetch_rows(0)
+        .fetch_array_size(2)
+        .build()?
+        .query_arrow(oracledb::BindParameters::default())?;
+    let ids = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    assert!(ids.iter().eq(expected.iter().map(|s| Some(s.as_str()))));
     Ok(())
 }

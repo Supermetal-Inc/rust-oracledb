@@ -45,6 +45,15 @@ use arrow_array::types::{ArrowPrimitiveType, Decimal256Type, DecimalType};
 #[cfg(feature = "arrow")]
 type Decimal256Value = <Decimal256Type as ArrowPrimitiveType>::Native;
 
+/// For positive padding, Arrow's maximum p-digit coefficient is 10^p - 1.
+#[cfg(feature = "arrow")]
+fn power_of_ten<D: DecimalType>(padding: usize) -> Option<D::Native> {
+    use arrow_array::ArrowNativeTypeOp;
+    D::MAX_FOR_EACH_PRECISION
+        .get(padding)
+        .map(|max| max.add_wrapping(D::Native::ONE))
+}
+
 /// Represents the value of NUMBER columns in the database.
 #[derive(Clone, Copy, PartialEq)]
 pub struct OracleNumber {
@@ -55,109 +64,55 @@ pub struct OracleNumber {
 }
 
 impl OracleNumber {
-    /// Converts an OracleNumber to the i128 value expected for Arrow
-    /// Decimal128 that fits within the specified precision and scale.
-    #[cfg(feature = "arrow")]
-    pub(crate) fn as_decimal128(
-        &self,
-        precision: u8,
-        scale: i8,
-    ) -> Result<i128, Error> {
-        // zero can be represented at any scale
-        if self.num_digits == 0 && self.decimal_point_index == 0 {
-            return Ok(0);
-        }
-
-        // the precision of the number cannot exceed the requested precision
-        if self.num_digits > precision {
-            return Err(Error::cannot_convert_to_arrow_decimal(
-                self.to_string(),
-                precision,
-                scale,
-            ));
-        }
-
-        // the scale of the number cannot exceed the requested scale
-        let num_scale = i16::from(self.num_digits) - self.decimal_point_index;
-        let num_zeros_to_add = i16::from(scale) - num_scale;
-        if num_zeros_to_add < 0 {
-            return Err(Error::cannot_convert_to_arrow_decimal(
-                self.to_string(),
-                precision,
-                scale,
-            ));
-        }
-
-        // add each of the digits to the result
-        let mut result: i128 = 0;
-        for i in 0..self.num_digits {
-            result = result.wrapping_mul(10);
-            result = result.wrapping_add(self.digits[i as usize].into());
-        }
-
-        // add any trailing zeros that are required
-        if num_zeros_to_add > 0 {
-            result = 10_i128
-                .checked_pow(num_zeros_to_add.try_into().unwrap())
-                .and_then(|factor| result.checked_mul(factor))
-                .ok_or_else(|| {
-                    Error::cannot_convert_to_arrow_decimal(
-                        self.to_string(),
-                        precision,
-                        scale,
-                    )
-                })?;
-        }
-
-        // validate precision and scale
-        arrow_array::types::Decimal128Type::validate_decimal_precision(
-            result, precision, scale,
-        )?;
-
-        if self.is_positive { Ok(result) } else { Ok(-result) }
+    pub(crate) fn as_float<T: FromStr>(&self) -> Result<T, Error>
+    where
+        T::Err: std::error::Error + Send + Sync + 'static,
+    {
+        self.to_string()
+            .parse::<T>()
+            .map_err(|e| Error::unexpected_error(Box::new(e)))
     }
 
-    /// Converts an OracleNumber to the integer coefficient expected for Arrow
-    /// Decimal256 with the specified precision and scale.
+    /// Returns the exact coefficient at the requested Arrow precision and scale.
     #[cfg(feature = "arrow")]
-    pub(crate) fn as_decimal256(
+    pub(crate) fn as_decimal<D: DecimalType>(
         &self,
         precision: u8,
         scale: i8,
-    ) -> Result<Decimal256Value, Error> {
+    ) -> Result<D::Native, Error> {
+        use arrow_array::ArrowNativeTypeOp;
+        use arrow_buffer::ArrowNativeType;
+
         if self.num_digits == 0 && self.decimal_point_index == 0 {
-            return Ok(Decimal256Value::default());
+            return Ok(D::Native::ZERO);
         }
-        let num_scale = i16::from(self.num_digits) - self.decimal_point_index;
-        let num_zeros_to_add = i16::from(scale) - num_scale;
-        if self.num_digits > precision || num_zeros_to_add < 0 {
-            return Err(Error::cannot_convert_to_arrow_decimal(
+        let source_scale =
+            i16::from(self.num_digits) - self.decimal_point_index;
+        let padding = i16::from(scale) - source_scale;
+        let out_of_range = || {
+            Error::cannot_convert_to_arrow_decimal(
                 self.to_string(),
                 precision,
                 scale,
-            ));
+            )
+        };
+        if self.num_digits > precision || padding < 0 {
+            return Err(out_of_range());
         }
-        let ten = Decimal256Value::from_i128(10);
-        let mut result = Decimal256Value::default();
-        for digit in &self.digits[..usize::from(self.num_digits)] {
-            result = result
-                .wrapping_mul(ten)
-                .wrapping_add(Decimal256Value::from_i128(i128::from(*digit)));
+        let ten = D::Native::usize_as(10);
+        let mut value = D::Native::ZERO;
+        for &digit in &self.digits[..usize::from(self.num_digits)] {
+            value = value
+                .mul_wrapping(ten)
+                .add_wrapping(D::Native::usize_as(usize::from(digit)));
         }
-        if num_zeros_to_add > 0 {
-            result = ten
-                .checked_pow(num_zeros_to_add.try_into().unwrap())
-                .and_then(|factor| result.checked_mul(factor))
-                .ok_or_else(|| {
-                    Error::cannot_convert_to_arrow_decimal(
-                        self.to_string(),
-                        precision,
-                        scale,
-                    )
-                })?;
+        if padding > 0 {
+            let factor = power_of_ten::<D>(padding as usize)
+                .ok_or_else(out_of_range)?;
+            value = value.mul_checked(factor).map_err(|_| out_of_range())?;
         }
-        Decimal256Type::validate_decimal_precision(result, precision, scale)?;
-        if self.is_positive { Ok(result) } else { Ok(-result) }
+        D::validate_decimal_precision(value, precision, scale)?;
+        Ok(if self.is_positive { value } else { value.neg_wrapping() })
     }
 
     /// Converts an Arrow Decimal256 value to an Oracle NUMBER using exact
@@ -190,6 +145,35 @@ impl OracleNumber {
         Ok(number)
     }
 }
+
+// Accumulate negative digits directly so the minimum signed integer is representable.
+macro_rules! checked_integer {
+    ($($t:ty),*) => {$(
+        impl TryFrom<&OracleNumber> for $t {
+            type Error = Error;
+            fn try_from(n: &OracleNumber) -> Result<Self, Error> {
+                let checked = || -> Option<Self> {
+                    if (!n.is_positive && Self::MIN == 0) || (n.num_digits != 0 && n.decimal_point_index < i16::from(n.num_digits)) {
+                        return None;
+                    }
+                    let mut value: Self = 0;
+                    for &digit in &n.digits[..usize::from(n.num_digits)] {
+                        let shifted = value.checked_mul(10)?;
+                        value = if n.is_positive { shifted.checked_add(digit as Self)? } else { shifted.checked_sub(digit as Self)? };
+                    }
+                    for _ in i16::from(n.num_digits)..n.decimal_point_index {
+                        value = value.checked_mul(10)?;
+                    }
+                    Some(value)
+                };
+                checked().ok_or_else(|| Error::unsupported_conversion("number", stringify!($t)))
+            }
+        }
+    )*};
+}
+checked_integer!(
+    i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
+);
 
 impl Default for OracleNumber {
     fn default() -> Self {
@@ -246,27 +230,28 @@ impl fmt::Display for OracleNumber {
     }
 }
 
+/// Sign, base-100 exponent and mantissa shared by materialized and direct fetches.
+fn wire_parts(bytes: &[u8]) -> (bool, i16, &[u8]) {
+    let (&header, groups) = bytes.split_first().expect("non-null NUMBER");
+    if header >= 128 {
+        (true, i16::from(header) - 193, groups)
+    } else {
+        (
+            false,
+            i16::from(!header) - 193,
+            groups.strip_suffix(&[102]).unwrap_or(groups),
+        )
+    }
+}
+
+#[cfg(feature = "arrow")]
+pub(crate) mod wire;
+
 impl FromBuf for OracleNumber {
     fn from_buf(buf: &[u8]) -> Self {
-        // the first byte is the exponent; positive numbers have the highest
-        // order bit set, whereas negative numbers have the highest order bit
-        // cleared and the bits inverted
-        let is_positive = buf[0] & 0x80 != 0;
-        let mut exponent_byte = buf[0];
-        if !is_positive {
-            exponent_byte = !exponent_byte;
-        }
-        exponent_byte = exponent_byte.wrapping_sub(193);
-        let exponent: i16 = (exponent_byte as i8).into();
+        let (is_positive, exponent, groups) = wire_parts(buf);
         let mut decimal_point_index = exponent * 2 + 2;
-
-        // the remaining bytes are mantissa digits; check for a trailing 102
-        // byte for negative numbers and, if present, reduce the number of
-        // mantissa digits
-        let mut num_mantissa_digits = buf.len() - 1;
-        if !is_positive && buf[num_mantissa_digits] == 102 {
-            num_mantissa_digits -= 1;
-        }
+        let num_mantissa_digits = groups.len();
 
         // a mantissa length of 0 implies a value of 0 (positive) or a value of
         // -1e126 (if negative)
@@ -278,11 +263,11 @@ impl FromBuf for OracleNumber {
         // base-100 digit
         let mut num_digits = 0;
         let mut digits = [0u8; constants::ORA_NUM_MAX_DIGITS];
-        for i in 0..num_mantissa_digits {
+        for (i, &encoded) in groups.iter().enumerate() {
             // positive numbers have 1 added to them whereas negative numbers
             // are subtracted from the value 101
             let mantissa_byte =
-                if is_positive { buf[i + 1] - 1 } else { 101 - buf[i + 1] };
+                if is_positive { encoded - 1 } else { 101 - encoded };
 
             // process the first digit; leading zeroes are ignored
             let mut digit = mantissa_byte / 10;

@@ -37,8 +37,8 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    Decimal128Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array,
@@ -489,6 +489,7 @@ fn test_3809(
     let sql = format!("select {value} from dual");
     let error = conn
         .statement(&sql)?
+        .prefetch_rows(0)
         .with_requested_schema(schema)
         .build()?
         .query_arrow(oracledb::BindParameters::default())
@@ -565,6 +566,9 @@ fn test_3812(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
 }
 
 #[rstest]
+#[case::int32_positive_overflow("2147483648", DataType::Int32)]
+#[case::int32_negative_overflow("-2147483649", DataType::Int32)]
+#[case::int32_fraction("-0.001", DataType::Int32)]
 #[case::integer_overflow("128", DataType::Int8)]
 #[case::negative_unsigned("-1", DataType::UInt64)]
 #[case::fractional_integer("1.25", DataType::Int64)]
@@ -579,6 +583,7 @@ fn test_3813(
     let sql = format!("select {value} from dual");
     let error = conn
         .statement(&sql)?
+        .prefetch_rows(0)
         .with_requested_schema(schema)
         .build()?
         .query_arrow(oracledb::BindParameters::default())
@@ -1048,5 +1053,156 @@ fn test_3826(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
         assert!(!values.is_null(row));
         assert_eq!(values.value(row).to_string(), "1225");
     }
+    Ok(())
+}
+
+#[rstest]
+#[case(0)]
+#[case(2)]
+fn direct_repeats_preserve_values(
+    conn: oracledb::Connection,
+    #[case] prefetch: u32,
+) -> Result<(), oracledb::Error> {
+    let sql = "select case when level <= 4 then -2147483648 when level > 7 then 2147483647 end,
+        case when level <= 4 then -123.45 when level > 7 then 0.01 end,
+        cast(case when level <= 4 then 'café' when level > 7 then '東京' end as varchar2(32))
+        from dual connect by level <= 12 order by level";
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("N", DataType::Int32, true),
+        Field::new("D", DataType::Decimal128(8, 2), true),
+        Field::new("T", DataType::Utf8, true),
+    ]));
+    let reader = conn
+        .statement(sql)?
+        .prefetch_rows(prefetch)
+        .fetch_array_size(2)
+        .arrow_batch_size(3)
+        .with_requested_schema(schema)
+        .build()?
+        .query_arrow_batches(oracledb::BindParameters::default())?;
+    let mut expected = [(Some(i32::MIN), Some(-12345), Some("café")); 4]
+        .into_iter()
+        .chain([(None, None, None); 3])
+        .chain([(Some(i32::MAX), Some(1), Some("東京")); 5]);
+    for batch in reader {
+        let batch = batch?;
+        let ints = batch.column(0).as_primitive::<Int32Type>();
+        let decimals = batch.column(1).as_primitive::<Decimal128Type>();
+        let texts = batch.column(2).as_string::<i32>();
+        for ((n, d), t) in ints.iter().zip(decimals.iter()).zip(texts.iter()) {
+            assert_eq!(Some((n, d, t)), expected.next());
+        }
+    }
+    assert_eq!(expected.next(), None);
+    Ok(())
+}
+
+/// Run the same result through execute-prefetched DbValues and through wire
+/// writers. The repeating rows cross both fetch and Arrow batch boundaries.
+#[rstest]
+fn direct_scalars_match_staged(
+    conn: oracledb::Connection,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use DataType::*;
+    let fields = [
+        ("cast(x as number(2))", Int8),
+        ("cast(x as number(4))", Int16),
+        ("cast(x as number(9))", Int32),
+        ("cast(x as number(18))", Int64),
+        ("abs(x)", UInt8),
+        ("abs(x)", UInt16),
+        ("abs(x)", UInt32),
+        ("abs(x)", UInt64),
+        ("x / 7", Float32),
+        ("x / 7", Float64),
+        ("x / 100", Decimal128(12, 2)),
+        ("x * 1e40", Decimal256(60, 4)),
+        ("x / 100", Utf8),
+        ("x / 100", LargeUtf8),
+        ("cast(x as binary_float)", Float32),
+        ("cast(x as binary_double)", Float64),
+        (
+            "case when x is null then null when x > 0 then true else false end",
+            Boolean,
+        ),
+        ("cast(to_char(x) as char(12))", Utf8),
+        ("to_char(x)", LargeUtf8),
+        ("cast(to_char(x) || '東京' as nvarchar2(10))", Utf8),
+        ("cast(to_char(x) || 'é' as nchar(8))", LargeUtf8),
+        ("case when x is not null then hextoraw('0080ff') end", Binary),
+        ("case when x is not null then hextoraw('0080ff') end", LargeBinary),
+        ("date '2000-02-29' + x", Timestamp(TimeUnit::Second, None)),
+        (
+            "timestamp '2000-02-29 11:23:45.987654321' + numtodsinterval(x,'DAY')",
+            Timestamp(TimeUnit::Nanosecond, None),
+        ),
+        (
+            "cast(timestamp '2000-02-29 11:23:45 +03:00' + numtodsinterval(x,'DAY') as timestamp with time zone)",
+            Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        ),
+        (
+            "cast(timestamp '2000-02-29 11:23:45 +03:00' + numtodsinterval(x,'DAY') as timestamp with local time zone)",
+            Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+        ),
+    ];
+    let sql = format!(
+        "select {} from (select level id, case when level <= 4 then -11 when level > 7 then 12 end x from dual connect by level <= 12) order by id",
+        fields.iter().map(|(expr, _)| *expr).collect::<Vec<_>>().join(", ")
+    );
+    let schema = Arc::new(Schema::new(
+        fields
+            .iter()
+            .enumerate()
+            .map(|(i, (_, t))| Field::new(format!("c{i}"), t.clone(), true))
+            .collect::<Vec<_>>(),
+    ));
+    let run = |prefetch| -> Result<Vec<_>, Box<dyn std::error::Error>> {
+        Ok(conn
+            .statement(&sql)?
+            .prefetch_rows(prefetch)
+            .fetch_array_size(2)
+            .arrow_batch_size(3)
+            .with_requested_schema(schema.clone())
+            .build()?
+            .query_arrow_batches(oracledb::BindParameters::default())?
+            .collect::<Result<Vec<_>, _>>()?)
+    };
+    let staged = run(32)?;
+    assert_eq!(staged.len(), 4);
+    assert_eq!(run(0)?, staged);
+    assert_eq!(run(2)?, staged);
+    Ok(())
+}
+
+#[rstest]
+#[case("128", DataType::Int8)]
+#[case("-1", DataType::UInt64)]
+#[case("1.5", DataType::Int16)]
+#[case("1e30", DataType::Int64)]
+#[case("1.234", DataType::Decimal256(20, 2))]
+fn direct_errors_match_staged(
+    conn: oracledb::Connection,
+    #[case] value: &str,
+    #[case] ty: DataType,
+) -> Result<(), oracledb::Error> {
+    let sql = format!(
+        "select case when level <= 2 then 1 else {value} end from dual connect by level <= 5 order by level"
+    );
+    let schema = Arc::new(Schema::new(vec![Field::new("n", ty, true)]));
+    let run = |prefetch| -> Result<_, oracledb::Error> {
+        let mut reader = conn
+            .statement(&sql)?
+            .prefetch_rows(prefetch)
+            .fetch_array_size(8)
+            .arrow_batch_size(2)
+            .with_requested_schema(schema.clone())
+            .build()?
+            .query_arrow_batches(oracledb::BindParameters::default())?;
+        let first = reader.next().unwrap().unwrap();
+        let error = reader.next().unwrap().unwrap_err();
+        assert!(reader.next().is_none());
+        Ok((first, error.to_string()))
+    };
+    assert_eq!(run(0)?, run(10)?);
     Ok(())
 }

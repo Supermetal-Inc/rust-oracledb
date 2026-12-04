@@ -73,6 +73,18 @@ impl Default for OracleTimestamp {
 }
 
 impl OracleTimestamp {
+    pub(crate) fn from_fetch_bytes(
+        bytes: &[u8],
+        db: &crate::db_type::DbType,
+        client: &crate::client::Client,
+    ) -> Result<Self, Error> {
+        let mut ts = Self::from_buf(bytes);
+        if db.ora_type_num == crate::constants::ORA_TYPE_NUM_TIMESTAMP_LTZ {
+            ts.adjust_timestamp_ltz_to_utc(client.db_timezone_offset()?)?;
+        }
+        Ok(ts)
+    }
+
     /// Adjusts the timestamp to be UTC based on the database time zone offset.
     /// An error is returned if the database timezone offset is a named time
     /// zone or if the conversion to chrono::NaiveDate is unsuccessful.

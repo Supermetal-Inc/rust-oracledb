@@ -34,11 +34,12 @@ edition = "2024"
 rust-version = "1.89"
 
 [features]
-arrow = ["dep:arrow-array", "dep:arrow-schema"]
+arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema"]
 
 [dependencies]
 aes = "0.9.1"
 arrow-array = { version = "60.1.0", optional = true }
+arrow-buffer = { version = "60.1.0", optional = true }
 arrow-schema = { version = "60.1.0", optional = true }
 base16ct = { version = "1.0.0", features = ["alloc"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
@@ -56,6 +57,7 @@ webpki-roots = "1.0.8"
 whoami = "2.1.2"
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 rstest = "0.26.1"
 
 [lib]
@@ -63,4 +65,9 @@ doctest = false
 
 [[example]]
 name = "simple_arrow_query"
+required-features = ["arrow"]
+
+[[bench]]
+name = "query_arrow_batches"
+harness = false
 required-features = ["arrow"]

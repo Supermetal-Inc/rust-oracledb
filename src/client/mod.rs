@@ -952,6 +952,27 @@ impl Client {
         }
     }
 
+    #[cfg(feature = "arrow")]
+    pub(crate) fn fetch_arrow(
+        &mut self,
+        statement: &mut CachedStatement,
+        client_ref: &ClientRef,
+        last_row: Option<DbRow>,
+        writer: &mut crate::arrow::RecordBatchCreator,
+        limit: usize,
+    ) -> Result<Response, Error> {
+        // Older protocols, REF cursors and deferred values use staged rows.
+        if !self.supports_end_of_response()
+            || statement.sql().is_empty()
+            || !writer.prepare_fetch(statement.out_metadata())
+        {
+            return self.fetch(statement, client_ref, last_row);
+        }
+        let mut message = FetchMessage::new(statement, None);
+        message.arrow = Some((writer, limit));
+        self.process_message(&mut message)
+    }
+
     /// Fetches all rows from the database given the initial response returned
     /// for the execute (or an empty response if using a REF cursor).
     pub(crate) fn fetch_all_rows(

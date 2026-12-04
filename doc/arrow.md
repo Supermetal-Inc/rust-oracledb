@@ -287,3 +287,13 @@ values must fit Oracle NUMBER's numeric range and the driver's NUMBER
 representation. Values that cannot be represented return an error.
 
 [Apache Arrow]: https://docs.rs/crate/arrow/latest
+
+### Benchmarking streaming fetches
+
+With the example connection variables `RSO_EXAMPLES_CONNECT_STRING`,
+`RSO_EXAMPLES_MAIN_USER`, and `RSO_EXAMPLES_MAIN_PASSWORD` set, run
+`cargo bench --features arrow --bench query_arrow_batches`.
+The benchmark streams 8,192 rows per query from `DUAL` in 1,024-row batches.
+It covers text (including national-character conversion), RAW, integer, decimal,
+float, Boolean, temporal, and row-ID results. Requested-schema cases include unsigned
+integers, NUMBER as floating point or text, and Decimal256.
