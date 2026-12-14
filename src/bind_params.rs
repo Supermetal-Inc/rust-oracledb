@@ -108,8 +108,7 @@ impl BindParameters<'_> {
                         value.validate()?;
                         bind_info.check_and_set_metadata(
                             first_row,
-                            value.db_type(),
-                            value.max_size(),
+                            *value,
                             binds_changed,
                         )?;
                     }
@@ -130,12 +129,12 @@ impl BindParameters<'_> {
                     arrow::validate_column(column)?;
                     let db_type = arrow::column_db_type(column)?;
                     let max_size = arrow::column_max_size(column);
-                    bind_info.check_and_set_metadata(
-                        true,
+                    bind_info.set_metadata(
                         db_type,
                         max_size,
+                        None,
                         binds_changed,
-                    )?;
+                    );
                 }
             }
         }
@@ -149,7 +148,7 @@ impl BindParameters<'_> {
         column_index: usize,
         bind_info: &BindInfo,
         buf: &mut WriteBuffer,
-    ) {
+    ) -> Result<(), Error> {
         let metadata = bind_info.metadata.as_ref().unwrap();
         match self {
             Self::Slice(params) => params[row_index][column_index].to_buf(
@@ -160,7 +159,7 @@ impl BindParameters<'_> {
             #[cfg(feature = "arrow")]
             Self::Arrow(batch) => {
                 let column = batch.column(column_index);
-                arrow::write_to_buf(column, row_index, metadata, buf);
+                arrow::write_to_buf(column, row_index, metadata, buf)
             }
         }
     }

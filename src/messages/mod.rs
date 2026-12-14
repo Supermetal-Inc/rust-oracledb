@@ -44,6 +44,7 @@ mod marker;
 mod ping;
 mod protocol;
 mod rollback;
+mod session_release;
 
 use crate::client::Client;
 use crate::constants;
@@ -267,10 +268,10 @@ pub(crate) trait Message {
     /// default processing is to check the response for an error.
     fn post_deserialize(
         &mut self,
-        _client: &mut Client,
+        client: &mut Client,
         resp: &mut Response,
     ) -> Result<(), Error> {
-        resp.check_for_error()
+        resp.check_for_error(client)
     }
 
     /// Called just before the message is sent to the database for processing.
@@ -287,7 +288,11 @@ pub(crate) trait Message {
 
     /// Serializes the message to the write buffer. All messages must implement
     /// this method.
-    fn serialize(&self, client: &Client, buf: &mut WriteBuffer);
+    fn serialize(
+        &self,
+        client: &Client,
+        buf: &mut WriteBuffer,
+    ) -> Result<(), Error>;
 
     /// Serializes the message's extended data to the write buffer. Only
     /// messages which require extended data need to implement this.
@@ -295,7 +300,8 @@ pub(crate) trait Message {
         &self,
         _client: &Client,
         _buf: &mut WriteBuffer,
-    ) {
+    ) -> Result<(), Error> {
+        Ok(())
     }
 }
 
@@ -308,9 +314,11 @@ pub(crate) use execute::ExecuteMessage;
 pub(crate) use fast_auth::FastAuthMessage;
 pub(crate) use fetch::FetchMessage;
 pub(crate) use flush_out_binds::FlushOutBindsMessage;
-pub(crate) use lob_op::{LobOp, LobOpMessage};
+pub(crate) use lob_op::LobOp;
+pub(crate) use lob_op::LobOpMessage;
 pub(crate) use logoff::LogoffMessage;
 pub(crate) use marker::MarkerMessage;
 pub(crate) use ping::PingMessage;
 pub(crate) use protocol::ProtocolMessage;
 pub(crate) use rollback::RollbackMessage;
+pub(crate) use session_release::SessionReleaseMessage;

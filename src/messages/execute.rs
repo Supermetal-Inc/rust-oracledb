@@ -70,7 +70,7 @@ impl ExecuteMessage<'_, '_> {
         &self,
         buf: &mut WriteBuffer,
         bind_indexes: Vec<usize>,
-    ) {
+    ) -> Result<(), Error> {
         let binds = self.statement.binds();
         for row_index in 0..self.params.num_rows() {
             buf.write_u8(constants::TTC_MSG_TYPE_ROW_DATA);
@@ -80,9 +80,10 @@ impl ExecuteMessage<'_, '_> {
                     *column_index,
                     &binds[*column_index],
                     buf,
-                );
+                )?;
             }
         }
+        Ok(())
     }
 
     fn write_define_metadata(&self, client: &Client, buf: &mut WriteBuffer) {
@@ -91,7 +92,11 @@ impl ExecuteMessage<'_, '_> {
         }
     }
 
-    fn write_full_execute(&self, client: &Client, buf: &mut WriteBuffer) {
+    fn write_full_execute(
+        &self,
+        client: &Client,
+        buf: &mut WriteBuffer,
+    ) -> Result<(), Error> {
         // determine options and flags to use
         let mut options: u32 = 0;
         let mut exec_flags: u32 = 0;
@@ -214,7 +219,7 @@ impl ExecuteMessage<'_, '_> {
         }
         if !statement.has_cursor() || statement.is_ddl() {
             if statement.sql().is_empty() {
-                todo!();
+                return Err(Error::empty_statement());
             }
             let sql_bytes = statement.sql().as_bytes();
             buf.write_bytes_with_length(sql_bytes);
@@ -250,13 +255,18 @@ impl ExecuteMessage<'_, '_> {
                 .statement
                 .bind_indexes_for_execute(client.max_string_size(), false);
             if !bind_indexes.is_empty() {
-                self.write_bind_params(buf, bind_indexes);
+                self.write_bind_params(buf, bind_indexes)?;
             }
         }
+        Ok(())
     }
 
     /// Writes the re-execute message to the buffer.
-    fn write_reexecute(&self, client: &Client, buf: &mut WriteBuffer) {
+    fn write_reexecute(
+        &self,
+        client: &Client,
+        buf: &mut WriteBuffer,
+    ) -> Result<(), Error> {
         // determine options and flags to use
         let fn_type: u8;
         let mut options_1: u32 = 0;
@@ -283,8 +293,9 @@ impl ExecuteMessage<'_, '_> {
             .statement
             .bind_indexes_for_execute(client.max_string_size(), true);
         if !bind_indexes.is_empty() {
-            self.write_bind_params(buf, bind_indexes);
+            self.write_bind_params(buf, bind_indexes)?;
         }
+        Ok(())
     }
 
     /// Creates a new execute message.
@@ -422,6 +433,11 @@ impl Message for ExecuteMessage<'_, '_> {
         }
     }
 
+    /// Called after deserialization has taken place and performs bookkeeping
+    /// on the statement. It also determines if an error took place or not. If
+    /// a statement is executed and rows are fetched (or the end of fetch has
+    /// been detected) then a define is not required, even if normally such a
+    /// define would be required.
     fn post_deserialize(
         &mut self,
         client: &mut Client,
@@ -429,7 +445,14 @@ impl Message for ExecuteMessage<'_, '_> {
     ) -> Result<(), Error> {
         self.statement.set_cursor_id(resp.get_cursor_id());
         self.statement.set_binds_not_changed();
-        resp.check_for_statement_error(client, self.statement)
+        let result = resp.check_for_statement_error(client, self.statement);
+        if self.statement.requires_define()
+            && (resp.is_end_of_fetch()
+                || resp.get_rowcount(self.statement) > 0)
+        {
+            self.statement.clear_requires_define();
+        }
+        result
     }
 
     /// Runs before deserialization takes place. Ensures that the size of the
@@ -440,13 +463,20 @@ impl Message for ExecuteMessage<'_, '_> {
         resp.set_num_columns(self.statement.out_metadata().len());
     }
 
+    /// Returns whether the message needs to be sent a second time in order to
+    /// complete the execution. Currently this occurs when a define is required
+    /// (LOB columns detected) or when renegotiation is required.
     fn resend_needed(&self) -> bool {
         self.data_types_message.is_some() || self.statement.requires_define()
     }
 
-    fn serialize(&self, client: &Client, buf: &mut WriteBuffer) {
+    fn serialize(
+        &self,
+        client: &Client,
+        buf: &mut WriteBuffer,
+    ) -> Result<(), Error> {
         if let Some(ref data_types_message) = self.data_types_message {
-            data_types_message.serialize(client, buf);
+            data_types_message.serialize(client, buf)
         } else if !self.statement.has_cursor()
             || self.statement.sql().is_empty()
             || self.statement.no_prefetch()
@@ -455,9 +485,9 @@ impl Message for ExecuteMessage<'_, '_> {
             || self.statement.requires_define()
             || self.statement.is_ddl()
         {
-            self.write_full_execute(client, buf);
+            self.write_full_execute(client, buf)
         } else {
-            self.write_reexecute(client, buf);
+            self.write_reexecute(client, buf)
         }
     }
 }

@@ -32,8 +32,10 @@ use std::sync::Arc;
 
 use crate::client::Client;
 use crate::constants;
+use crate::db_object::DbObjectType;
+use crate::db_object::DbObjectTypeIdentity;
 use crate::db_type::DbType;
-use crate::dbobject::{DbObjectType, DbObjectTypeIdentity};
+use crate::db_value::ToDbValue;
 use crate::error::Error;
 use crate::read_buffer::ReadBuffer;
 use crate::vector::VectorStorageFormat;
@@ -48,7 +50,7 @@ const VECTOR_META_FLAG_SPARSE_VECTOR: u8 = 0x02;
 
 /// An object type awaiting discovery or its shared type handle.
 #[derive(Clone, Debug)]
-enum MetadataObjectType {
+enum MetadataDbObjectType {
     Pending(DbObjectTypeIdentity),
     Resolved(Arc<DbObjectType>),
 }
@@ -60,6 +62,7 @@ enum MetadataObjectType {
 pub struct Metadata {
     name: String,
     db_type: &'static DbType,
+    charset_id: u16,
     null_by_describe: bool,
     nullable: bool,
     precision: u8,
@@ -69,7 +72,7 @@ pub struct Metadata {
     vector_storage_format: Option<VectorStorageFormat>,
     vector_dimensions: u32,
     vector_flags: u8,
-    object_type: Option<MetadataObjectType>,
+    db_object_type: Option<MetadataDbObjectType>,
     domain: Option<(String, String)>,
     annotations: Vec<(String, String)>,
 }
@@ -85,14 +88,16 @@ impl Metadata {
         nullable: bool,
         is_array: bool,
     ) -> Self {
-        let actual_max_size: u32 = if max_size == 0 {
-            db_type.default_size
-        } else {
-            max_size.try_into().unwrap()
-        };
+        let actual_max_size: u32 =
+            if max_size == 0 || db_type.default_size == 0 {
+                db_type.default_size
+            } else {
+                max_size.try_into().unwrap()
+            };
         Self {
             name,
             db_type,
+            charset_id: 0,
             nullable,
             null_by_describe: false,
             precision,
@@ -102,9 +107,76 @@ impl Metadata {
             vector_storage_format: None,
             vector_dimensions: 0,
             vector_flags: 0,
-            object_type: None,
+            db_object_type: None,
             domain: None,
             annotations: Vec::new(),
+        }
+    }
+
+    /// Returns the character set ID.
+    pub(crate) fn charset_id(&self) -> u16 {
+        self.charset_id
+    }
+
+    /// Checks whether the specified value is fully compatible with the
+    /// metadata and returns an error if it is not. In addition, the encoding
+    /// is checked if the value is a string since database objects and direct
+    /// path load require full encoding by the client.
+    pub(crate) fn check_full_compatibility_and_encoding(
+        &self,
+        value: &impl ToDbValue,
+    ) -> Result<(), Error> {
+        if !self.is_fully_compatible_with(value) {
+            let base_from_type = value
+                .db_object_type()
+                .map(|t| t.fqn())
+                .unwrap_or_else(|| value.db_type().name().to_owned());
+            let from_type = if self.max_size == 0 {
+                base_from_type
+            } else {
+                format!("{}({})", base_from_type, self.max_size)
+            };
+            let to_type = self.data_type();
+            Err(Error::unsupported_conversion(&from_type, &to_type))
+        } else if self.charset_id != 0
+            && !matches!(
+                self.charset_id,
+                constants::CHARSET_ID_UTF8 | constants::CHARSET_ID_UTF16,
+            )
+        {
+            Err(Error::not_implemented(format!(
+                "encoding strings in character set {}",
+                self.charset_id
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Binds must preserve the declared SQL type even when the protocol
+    /// can encode both types the same way (for example NCHAR and NVARCHAR2).
+    pub(crate) fn matches_bind_type(&self, value: &dyn ToDbValue) -> bool {
+        self.db_type == value.db_type()
+            && self.db_object_type() == value.db_object_type()
+    }
+
+    /// Checks that all rows in a batch use the same bind type.
+    pub(crate) fn check_bind_type(
+        &self,
+        value: &dyn ToDbValue,
+    ) -> Result<(), Error> {
+        if self.matches_bind_type(value) {
+            Ok(())
+        } else {
+            let from_type = value
+                .db_object_type()
+                .map(|t| t.fqn())
+                .unwrap_or_else(|| value.db_type().name().to_owned());
+            let to_type = self
+                .db_object_type()
+                .map(|t| t.fqn())
+                .unwrap_or_else(|| self.db_type.name().to_owned());
+            Err(Error::unsupported_conversion(&from_type, &to_type))
         }
     }
 
@@ -130,6 +202,7 @@ impl Metadata {
         let mut metadata = Self {
             name: String::new(),
             db_type: crate::DB_TYPE_UNKNOWN,
+            charset_id: 0,
             nullable: false,
             precision: 0,
             scale: 0,
@@ -139,7 +212,7 @@ impl Metadata {
             vector_storage_format: None,
             vector_dimensions: 0,
             vector_flags: 0,
-            object_type: None,
+            db_object_type: None,
             domain: None,
             annotations: Vec::new(),
         };
@@ -170,7 +243,7 @@ impl Metadata {
         let obj_schema = buf.read_utf8_with_double_length()?.into_owned();
         let obj_name = buf.read_utf8_with_double_length()?.into_owned();
         if metadata.db_type == crate::DB_TYPE_OBJECT {
-            metadata.set_object_type_identity(DbObjectTypeIdentity {
+            metadata.set_db_object_type_identity(DbObjectTypeIdentity {
                 schema: obj_schema,
                 package_name: None,
                 name: obj_name,
@@ -224,15 +297,85 @@ impl Metadata {
         self.null_by_describe
     }
 
+    /// Checks whether the specified value is fully compatible with the
+    /// metadata (including size).
+    pub(crate) fn is_fully_compatible_with(
+        &self,
+        value: &dyn ToDbValue,
+    ) -> bool {
+        if !self.is_type_compatible_with(value) {
+            false
+        } else {
+            let max_size = self.max_size as usize;
+            value.max_size() <= max_size
+        }
+    }
+
+    /// Checks whether the specified value is type compatible with the
+    /// metadata. Note that protocol compatibility is the base criteria for
+    /// this.
+    pub(crate) fn is_type_compatible_with(
+        &self,
+        value: &dyn ToDbValue,
+    ) -> bool {
+        match self.db_type {
+            crate::DB_TYPE_CHAR
+            | crate::DB_TYPE_NCHAR
+            | crate::DB_TYPE_VARCHAR
+            | crate::DB_TYPE_NVARCHAR => {
+                matches!(
+                    value.db_type(),
+                    crate::DB_TYPE_CHAR
+                        | crate::DB_TYPE_NCHAR
+                        | crate::DB_TYPE_VARCHAR
+                        | crate::DB_TYPE_NVARCHAR
+                )
+            }
+            crate::DB_TYPE_LONG => {
+                matches!(
+                    value.db_type(),
+                    crate::DB_TYPE_CHAR
+                        | crate::DB_TYPE_NCHAR
+                        | crate::DB_TYPE_VARCHAR
+                        | crate::DB_TYPE_NVARCHAR
+                        | crate::DB_TYPE_LONG
+                )
+            }
+            crate::DB_TYPE_DATE
+            | crate::DB_TYPE_TIMESTAMP
+            | crate::DB_TYPE_TIMESTAMP_LTZ
+            | crate::DB_TYPE_TIMESTAMP_TZ => {
+                matches!(
+                    value.db_type(),
+                    crate::DB_TYPE_DATE
+                        | crate::DB_TYPE_TIMESTAMP
+                        | crate::DB_TYPE_TIMESTAMP_LTZ
+                        | crate::DB_TYPE_TIMESTAMP_TZ
+                )
+            }
+            crate::DB_TYPE_LONG_RAW => {
+                matches!(
+                    value.db_type(),
+                    crate::DB_TYPE_RAW | crate::DB_TYPE_LONG_RAW
+                )
+            }
+            crate::DB_TYPE_OBJECT => {
+                self.db_object_type() == value.db_object_type()
+            }
+            _ => self.db_type == value.db_type(),
+        }
+    }
+
     /// Creates metadata for an object attribute or collection element.
     pub(crate) fn new_object_field(
+        client: &Client,
         name: String,
         db_type: &'static DbType,
         max_size: u32,
         precision: u8,
         scale: i8,
     ) -> Self {
-        Self::new(
+        let mut metadata = Self::new(
             name,
             db_type,
             max_size as usize,
@@ -240,7 +383,16 @@ impl Metadata {
             scale,
             true,
             false,
-        )
+        );
+        if db_type.is_string_type() {
+            metadata.charset_id = if db_type.csfrm == constants::CS_FORM_NCHAR
+            {
+                client.get_ncharset_id()
+            } else {
+                client.get_charset_id()
+            };
+        }
+        metadata
     }
 
     /// Returns a new scalar with the given type and maximum size.
@@ -267,16 +419,17 @@ impl Metadata {
     }
 
     /// Replaces a pending identity with its discovered object type.
-    pub(crate) fn resolve_object_type(
+    pub(crate) fn resolve_db_object_type(
         &mut self,
         lookup: impl FnOnce(
             &DbObjectTypeIdentity,
         ) -> Result<Arc<DbObjectType>, Error>,
     ) -> Result<(), Error> {
-        if let Some(MetadataObjectType::Pending(identity)) = &self.object_type
+        if let Some(MetadataDbObjectType::Pending(identity)) =
+            &self.db_object_type
         {
-            self.object_type =
-                Some(MetadataObjectType::Resolved(lookup(identity)?));
+            self.db_object_type =
+                Some(MetadataDbObjectType::Resolved(lookup(identity)?));
         }
         Ok(())
     }
@@ -303,22 +456,23 @@ impl Metadata {
     }
 
     /// Attaches the shared object type handle.
-    pub(crate) fn set_object_type(&mut self, typ: Arc<DbObjectType>) {
-        self.object_type = Some(MetadataObjectType::Resolved(typ));
+    pub(crate) fn set_db_object_type(&mut self, typ: Arc<DbObjectType>) {
+        self.db_object_type = Some(MetadataDbObjectType::Resolved(typ));
     }
 
     /// Records a pending object type, treating SYS.XMLTYPE as a scalar
     /// datatype.
-    pub(crate) fn set_object_type_identity(
+    pub(crate) fn set_db_object_type_identity(
         &mut self,
         identity: DbObjectTypeIdentity,
     ) {
         if identity.is_xmltype() {
             self.db_type = crate::DB_TYPE_XMLTYPE;
-            self.object_type = None;
+            self.db_object_type = None;
         } else {
             self.db_type = crate::DB_TYPE_OBJECT;
-            self.object_type = Some(MetadataObjectType::Pending(identity));
+            self.db_object_type =
+                Some(MetadataDbObjectType::Pending(identity));
         }
     }
 
@@ -372,7 +526,8 @@ impl Metadata {
         buf.write_ub4(buffer_size);
         buf.write_ub4(0); // max number of elements
         buf.write_ub8(cont_flag);
-        if let Some(MetadataObjectType::Resolved(typ)) = &self.object_type {
+        if let Some(MetadataDbObjectType::Resolved(typ)) = &self.db_object_type
+        {
             buf.write_bytes_with_double_length(Some(typ.oid()));
             buf.write_ub4(typ.version().into());
         } else {
@@ -457,6 +612,15 @@ impl Metadata {
         }
     }
 
+    /// Returns the database object type, or None for a field without a
+    /// database object type.
+    pub fn db_object_type(&self) -> Option<&Arc<DbObjectType>> {
+        match &self.db_object_type {
+            Some(MetadataDbObjectType::Resolved(typ)) => Some(typ),
+            _ => None,
+        }
+    }
+
     /// Returns the database type of the data.
     pub fn db_type(&self) -> &'static DbType {
         self.db_type
@@ -495,20 +659,6 @@ impl Metadata {
     /// Returns whether the data allows nulls or not.
     pub fn nullable(&self) -> bool {
         self.nullable
-    }
-
-    /// Returns the database object type, or None for a field without a
-    /// database object type. An error is raised if discovery is incomplete.
-    pub fn object_type(&self) -> Result<Option<Arc<DbObjectType>>, Error> {
-        match &self.object_type {
-            Some(MetadataObjectType::Resolved(typ)) => {
-                Ok(Some(Arc::clone(typ)))
-            }
-            Some(MetadataObjectType::Pending(_)) => {
-                Err(Error::db_object_type_unavailable())
-            }
-            None => Ok(None),
-        }
     }
 
     /// Returns the precision of the data. This is used for the precision of

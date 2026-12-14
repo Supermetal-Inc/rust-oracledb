@@ -30,7 +30,8 @@ use crate::client::ClientRef;
 use crate::constants;
 use crate::db_type::DbType;
 use crate::error::Error;
-use crate::messages::{LobOp, LobOpMessage};
+use crate::messages::LobOp;
+use crate::messages::LobOpMessage;
 use crate::read_buffer::ReadBuffer;
 use crate::utils;
 use std::borrow::Cow;
@@ -247,6 +248,11 @@ impl Lob {
             offset: 1,
             pending_read: io::Cursor::new(Vec::new()),
         })
+    }
+
+    /// Returns the locator for encoding an object attribute.
+    pub(crate) fn locator(&self) -> &[u8] {
+        &self.locator
     }
 
     /// Creates a LOB from its internal data.

@@ -30,6 +30,7 @@
 //-----------------------------------------------------------------------------
 
 mod error_info;
+mod session_info;
 
 use crate::client::Client;
 use crate::client::ClientRef;
@@ -47,6 +48,7 @@ use crate::statement::CachedStatement;
 
 pub use error_info::DbError;
 use error_info::ErrorInfo;
+use session_info::SessionInfo;
 
 pub(crate) struct Response {
     packet_type: u8,
@@ -65,11 +67,12 @@ pub(crate) struct Response {
     call_status: u32,
     end_of_fetch: bool,
     flush_out_binds: bool,
+    session_info: Option<SessionInfo>,
 }
 
 impl Response {
     /// Resolves object types in the supplied statement and pending REF cursors.
-    fn resolve_object_types(
+    fn resolve_db_object_types(
         &mut self,
         client: &mut Client,
         client_ref: &ClientRef,
@@ -82,7 +85,7 @@ impl Response {
             });
         for statement in std::iter::once(statement).chain(cursors) {
             for metadata in statement.out_metadata_mut() {
-                metadata.resolve_object_type(|identity| {
+                metadata.resolve_db_object_type(|identity| {
                     client.get_type(client_ref, &identity.lookup_name())
                 })?;
             }
@@ -125,8 +128,12 @@ impl Response {
     }
 
     /// Checks to see if any error has taken place and, if so, returns it.
-    pub(crate) fn check_for_error(&mut self) -> Result<(), Error> {
-        self.take_db_error().map_or(Ok(()), |e| Err(Error::db_error(e)))
+    pub(crate) fn check_for_error(
+        &mut self,
+        client: &mut Client,
+    ) -> Result<(), Error> {
+        self.take_db_error()
+            .map_or(Ok(()), |e| Err(client.check_for_dead_connection(e)))
     }
 
     /// Checks to see if any error has taken place after executing a statement
@@ -148,7 +155,7 @@ impl Response {
                 if db_error.should_close_cursor() {
                     client.close_cursor(statement);
                 }
-                Err(Error::db_error(db_error))
+                Err(client.check_for_dead_connection(db_error))
             }
         } else {
             Ok(())
@@ -261,24 +268,8 @@ impl Response {
                 let _replay_context = buf.read_bytes_with_double_length()?;
             }
             constants::TTC_SERVER_PIGGYBACK_SESS_RET => {
-                buf.read_ub2()?;
-                buf.read_u8()?;
-                let num_elements = buf.read_ub2()?;
-                if num_elements > 0 {
-                    buf.read_u8()?;
-                    for _ in 0..num_elements {
-                        if buf.read_ub2()? > 0 {
-                            let _key = buf.read_bytes_with_length()?;
-                        }
-                        if buf.read_ub2()? > 0 {
-                            let _value = buf.read_bytes_with_length()?;
-                        }
-                        let _session_flags = buf.read_ub2()?;
-                    }
-                }
-                let _flags = buf.read_ub4()?;
-                let _session_id = buf.read_ub4()?;
-                let _serial_num = buf.read_ub2()?;
+                let session_info = SessionInfo::deserialize(buf)?;
+                self.session_info = Some(session_info);
             }
             constants::TTC_SERVER_PIGGYBACK_SESS_SIGNATURE => {
                 let _num_dtys = buf.read_ub2()?;
@@ -343,13 +334,9 @@ impl Response {
         client_ref: &ClientRef,
         statement: &mut CachedStatement,
     ) -> Result<(), Error> {
-        self.resolve_object_types(client, client_ref, statement)
+        self.resolve_db_object_types(client, client_ref, statement)
             .and_then(|_| {
-                self.finalize_rows(
-                    client,
-                    client_ref,
-                    statement.out_metadata(),
-                )
+                self.finalize_rows(client_ref, statement.out_metadata())
             })
             .inspect_err(|_| self.cleanup_pending_values(client))
     }
@@ -357,7 +344,6 @@ impl Response {
     /// Finalizes pending objects, LOBs and cursors after type discovery.
     fn finalize_rows(
         &mut self,
-        client: &Client,
         client_ref: &ClientRef,
         metadata: &[Metadata],
     ) -> Result<(), Error> {
@@ -376,7 +362,6 @@ impl Response {
                     if let Some(data) = values.next().unwrap() {
                         row.finalize_column(
                             *column_num,
-                            client,
                             client_ref,
                             data,
                             &metadata[*column_num],
@@ -458,6 +443,7 @@ impl Response {
             call_status: 0,
             end_of_fetch: false,
             flush_out_binds: false,
+            session_info: None,
         }
     }
 
@@ -549,6 +535,11 @@ impl Response {
     /// Takes the rows from the response and returns them.
     pub(crate) fn take_rows(&mut self) -> Option<Vec<DbRow>> {
         self.rows.take()
+    }
+
+    /// Takes the session info from the response and returns it.
+    pub(crate) fn take_session_info(&mut self) -> Option<SessionInfo> {
+        self.session_info.take()
     }
 
     /// Takes the warning from the response and returns them.

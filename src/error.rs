@@ -47,9 +47,8 @@ pub enum ErrorKind {
     CannotConvertToArrowDecimal(String, u8, i8),
     ColumnTruncated(usize, usize),
     DbError(DbError),
-    DbObjectTypeUnavailable,
     DeadConnection,
-    DifferentTypes(&'static DbType, &'static DbType),
+    EmptyStatement,
     EndUserSecurityContextRequiresTcps,
     IfileCycleDetected(String, String),
     IntegerTooLarge(usize, usize),
@@ -79,6 +78,7 @@ pub enum ErrorKind {
     NoDataFound,
     NotConnected,
     NotImplemented(String),
+    NumericConversion,
     OperationNotSupportedOnBfile,
     OperationOnlySupportedOnBfile,
     OutOfData,
@@ -150,6 +150,8 @@ impl From<std::io::Error> for Error {
             || e.kind() == std::io::ErrorKind::TimedOut
         {
             Error::new(ErrorKind::CallTimeoutExceeded, None)
+        } else if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::new(ErrorKind::DeadConnection, Some(Box::new(e)))
         } else {
             Error::new(ErrorKind::StreamOperation, Some(Box::new(e)))
         }
@@ -159,6 +161,12 @@ impl From<std::io::Error> for Error {
 impl From<std::str::Utf8Error> for Error {
     fn from(e: std::str::Utf8Error) -> Error {
         Self::new(ErrorKind::InvalidEncodedString, Some(Box::new(e)))
+    }
+}
+
+impl From<std::num::TryFromIntError> for Error {
+    fn from(e: std::num::TryFromIntError) -> Error {
+        Self::new(ErrorKind::NumericConversion, Some(Box::new(e)))
     }
 }
 
@@ -226,19 +234,11 @@ impl fmt::Display for Error {
             ErrorKind::DbError(db_error) => {
                 fmt.write_str(db_error.message())?
             }
-            ErrorKind::DbObjectTypeUnavailable => {
-                fmt.write_str("database object type is no longer available")?
-            }
             ErrorKind::DeadConnection => {
                 fmt.write_str("the database or network closed the connection")?
             }
-            ErrorKind::DifferentTypes(initial_db_type, subsequent_db_type) => {
-                write!(
-                    fmt,
-                    "database type {} found when all earlier bind data was of \
-                     database type {}",
-                    subsequent_db_type, initial_db_type
-                )?
+            ErrorKind::EmptyStatement => {
+                fmt.write_str("statement has no SQL text to execute")?
             }
             ErrorKind::EndUserSecurityContextRequiresTcps => fmt.write_str(
                 "end_user_security_context requires use of the tcps protocol",
@@ -336,6 +336,9 @@ impl fmt::Display for Error {
                      (CONNECTION_ID={connection_id})"
             )?,
             ErrorKind::LockPoisoned => fmt.write_str("lock poisoned")?,
+            ErrorKind::NumericConversion => {
+                fmt.write_str("number conversion failed")?
+            }
             ErrorKind::OutOfData => fmt.write_str("out of data")?,
             ErrorKind::OutOfRange(m) => write!(fmt, "{}", m)?,
             ErrorKind::ParseError(s, p) => {
@@ -548,27 +551,27 @@ impl Error {
         )
     }
 
+    /// Returns an error raised by the database.
     pub(crate) fn db_error(db_error: DbError) -> Error {
         Error::new(ErrorKind::DbError(db_error), None)
     }
 
-    /// Returns an error for a nested type whose last strong owner was dropped.
-    pub(crate) fn db_object_type_unavailable() -> Error {
-        Error::new(ErrorKind::DbObjectTypeUnavailable, None)
-    }
-
+    /// Returns a dead connection error that took place because the network
+    /// socket was closed.
     pub(crate) fn dead_connection() -> Error {
         Error::new(ErrorKind::DeadConnection, None)
     }
 
-    pub(crate) fn different_types(
-        initial_db_type: &'static DbType,
-        subsequent_db_type: &'static DbType,
-    ) -> Error {
-        Error::new(
-            ErrorKind::DifferentTypes(initial_db_type, subsequent_db_type),
-            None,
-        )
+    /// Returns a dead connection error that took place because of a database
+    /// error.
+    pub(crate) fn dead_connection_from_db_error(cause: Error) -> Error {
+        Error::new(ErrorKind::DeadConnection, Some(Box::new(cause)))
+    }
+
+    /// Creates an error for an empty statement, that is, a statement with no
+    /// SQL text and no cursor associated it it.
+    pub(crate) fn empty_statement() -> Self {
+        Self::new(ErrorKind::EmptyStatement, None)
     }
 
     /// Creates an error for attempting Deep Data Security over a non-TCPS

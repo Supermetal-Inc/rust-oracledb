@@ -305,12 +305,19 @@ fn test_2711(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
     let _guard =
         common::create_table(&conn, "test_2711", "value varchar2(30)")?;
     let first: &[&dyn oracledb::ToDbValue] = &[&"first"];
-    let second: &[&dyn oracledb::ToDbValue] = &[&42];
-    let params = oracledb::BindParameters::Slice(&[first, second]);
-    let error = conn
-        .execute_batch("insert into test_2711 values (:1)", params)
-        .expect_err("mixed bind types in a batch must fail");
-    assert!(matches!(error.kind(), oracledb::ErrorKind::DifferentTypes(_, _)));
+    let national =
+        oracledb::TypedValue::new("second", oracledb::DB_TYPE_NVARCHAR)?;
+    for value in [&42 as &dyn oracledb::ToDbValue, &national] {
+        let second: &[&dyn oracledb::ToDbValue] = &[value];
+        let params = oracledb::BindParameters::Slice(&[first, second]);
+        let error = conn
+            .execute_batch("insert into test_2711 values (:1)", params)
+            .expect_err("mixed bind types in a batch must fail");
+        assert!(matches!(
+            error.kind(),
+            oracledb::ErrorKind::UnsupportedConversion(_, _)
+        ));
+    }
     Ok(())
 }
 
@@ -795,5 +802,74 @@ fn test_2729(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
         oracledb::BindParameters::default(),
     )?;
     assert_eq!(result.rows_affected(), 0);
+    Ok(())
+}
+
+#[rstest]
+/// Tests define requirements are handled correctly.
+#[case::no_rows(0)]
+#[case::one_row(1)]
+#[case::many_rows(200)]
+fn test_2730(
+    conn: oracledb::Connection,
+    #[case] num_rows: usize,
+) -> Result<(), oracledb::Error> {
+    let table_name = format!("test_2730_{num_rows}");
+    let _guard = common::create_table(
+        &conn,
+        &table_name,
+        "id number primary key, text clob",
+    )?;
+
+    // define method for populating the table
+    let populate_table = || -> Result<(), oracledb::Error> {
+        let sql = format!(
+            r#"
+            insert into {table_name}
+            select level, to_clob(level) from dual
+            connect by level <= 200
+            "#
+        );
+        conn.execute(&sql, &[])?;
+        conn.commit()
+    };
+
+    // define method for fetching from the table and confirming the correct
+    // number of rows were fetched
+    let perform_fetch = || -> Result<(), oracledb::Error> {
+        let sql =
+            format!("select * from {table_name} where rownum <= {num_rows}");
+        let mut count = 0;
+        for row in conn.query(&sql, &[])? {
+            row?;
+            count += 1;
+        }
+        assert_eq!(count, num_rows);
+        Ok(())
+    };
+
+    // populate table and perform two fetches to ensure that the statement is
+    // fully cached
+    populate_table()?;
+    perform_fetch()?;
+    perform_fetch()?;
+
+    // use another connection to truncate the table, then populate the table
+    // and perform two more fetches to ensure that the defines are handled
+    // correctly
+    let other_conn = common::conn();
+    other_conn.execute(&format!("truncate table {table_name}"), &[])?;
+    populate_table()?;
+    perform_fetch()?;
+    perform_fetch()?;
+
+    Ok(())
+}
+
+#[rstest]
+/// Tests handling of attempts to execute an empty statement.
+fn test_2731(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
+    let err = conn.execute("", &[]).unwrap_err();
+    assert_eq!(err.kind(), &oracledb::ErrorKind::EmptyStatement);
     Ok(())
 }

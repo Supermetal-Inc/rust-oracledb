@@ -111,11 +111,11 @@ impl OracleTimestamp {
                         date, db_timezone_offset
                     ))
                 })?;
-            self.year = new_date.year().try_into().unwrap();
-            self.month = new_date.month().try_into().unwrap();
-            self.day = new_date.day().try_into().unwrap();
-            self.hour = new_date.hour().try_into().unwrap();
-            self.minute = new_date.minute().try_into().unwrap();
+            self.year = new_date.year().try_into()?;
+            self.month = new_date.month().try_into()?;
+            self.day = new_date.day().try_into()?;
+            self.hour = new_date.hour().try_into()?;
+            self.minute = new_date.minute().try_into()?;
         }
         self.is_utc = true;
         Ok(())
@@ -294,18 +294,16 @@ impl ToBuf for OracleTimestamp {
         buf: &mut WriteBuffer,
         db_type: &'static DbType,
         write_length: bool,
-    ) {
+    ) -> Result<(), Error> {
         let mut actual_db_type = db_type;
         if db_type == crate::DB_TYPE_TIMESTAMP && self.nanoseconds() == 0 {
             actual_db_type = crate::DB_TYPE_DATE;
         }
         if write_length {
-            buf.write_u8(
-                actual_db_type.buffer_size_factor.try_into().unwrap(),
-            );
+            buf.write_u8(actual_db_type.buffer_size_factor.try_into()?);
         }
-        buf.write_u8((self.year() / 100 + 100).try_into().unwrap());
-        buf.write_u8((self.year() % 100 + 100).try_into().unwrap());
+        buf.write_u8((self.year() / 100 + 100).try_into()?);
+        buf.write_u8((self.year() % 100 + 100).try_into()?);
         buf.write_u8(self.month());
         buf.write_u8(self.day());
         buf.write_u8(self.hour() + 1);
@@ -318,6 +316,7 @@ impl ToBuf for OracleTimestamp {
                 buf.write_u8(constants::TZ_MINUTE_OFFSET);
             }
         }
+        Ok(())
     }
 }
 

@@ -43,7 +43,7 @@ use crate::config::Description;
 use crate::config::parse_redirect_data;
 use crate::constants;
 use crate::db_info::DbInfo;
-use crate::dbobject::DbObjectTypeCache;
+use crate::db_object::DbObjectTypeCache;
 use crate::end_user_security_context::EndUserSecurityContext;
 use crate::error::Error;
 use crate::messages::AuthMessage;
@@ -62,8 +62,10 @@ use crate::messages::Message;
 use crate::messages::PingMessage;
 use crate::messages::ProtocolMessage;
 use crate::messages::RollbackMessage;
+use crate::messages::SessionReleaseMessage;
 use crate::ora_type::OracleIntervalDS;
 use crate::read_buffer::ReadBuffer;
+use crate::response::DbError;
 use crate::response::Response;
 use crate::row::DbRow;
 use crate::row::Row;
@@ -88,10 +90,11 @@ pub struct Client {
     read_buf: Vec<u8>,
     write_buf: Vec<u8>,
     combo_key: Option<Vec<u8>>,
-    dbobject_type_cache: DbObjectTypeCache,
+    db_object_type_cache: DbObjectTypeCache,
     charset_id: u16,
     ncharset_id: u16,
     statement_cache: StatementCache,
+    drcp_enabled: bool,
     drcp_establish_session: bool,
     in_request: bool,
     override_ttc_field_version: u8,
@@ -109,6 +112,8 @@ pub struct Client {
     security_context: Option<EndUserSecurityContext>,
     temp_lobs_to_close: Vec<Vec<u8>>,
     db_timezone_offset: OracleIntervalDS,
+    session_id: usize,
+    serial_num: usize,
 }
 
 pub(crate) type ClientRef = std::sync::Arc<std::sync::Mutex<Client>>;
@@ -243,6 +248,14 @@ impl Client {
             self.receive_packets(buf, resp)?;
             message.deserialize(self, resp, buf)?;
         }
+        if let Some(session_info) = resp.take_session_info() {
+            self.session_id = session_info.session_id as usize;
+            self.serial_num = session_info.serial_num as usize;
+            if self.drcp_establish_session && session_info.changed {
+                self.statement_cache.clear_open_cursors();
+            }
+            self.drcp_establish_session = false;
+        }
         message.post_deserialize(self, resp)?;
         self.process_call_status(resp.call_status());
         if let Some(warning) = resp.take_warning() {
@@ -344,7 +357,7 @@ impl Client {
         if message.get_packet_type() == constants::PACKET_TYPE_DATA {
             self.write_piggybacks(buf);
         }
-        message.serialize(self, buf);
+        message.serialize(self, buf)?;
         self.transport.send_packets(
             message.get_packet_type(),
             message.get_packet_flags(),
@@ -353,7 +366,7 @@ impl Client {
         )?;
         if message.extended_data_needed() {
             buf.clear();
-            message.serialize_extended_data(self, buf);
+            message.serialize_extended_data(self, buf)?;
             self.transport.send_packets(
                 constants::PACKET_TYPE_DATA,
                 0,
@@ -678,6 +691,23 @@ impl Client {
         }
     }
 
+    /// Checks whether the database error resulted in a dead connection, and if
+    /// so, closes the transport and returns a dead connection error;
+    /// otherwise, it returns the database error.
+    pub(crate) fn check_for_dead_connection(
+        &mut self,
+        db_error: DbError,
+    ) -> Error {
+        let is_dead_connection = db_error.is_dead_connection();
+        let err = Error::db_error(db_error);
+        if is_dead_connection {
+            let _ = self.transport.close();
+            Error::dead_connection_from_db_error(err)
+        } else {
+            err
+        }
+    }
+
     /// Removes any Deep Data Security context stored on this client/session.
     pub(crate) fn clear_end_user_security_context(&mut self) {
         self.security_context = None;
@@ -695,9 +725,11 @@ impl Client {
             let _ = self.transport.close();
             return Ok(());
         }
-        self.dbobject_type_cache.clear();
+        self.db_object_type_cache.clear();
         self.end_request()?;
-        self.process_message(&mut LogoffMessage::new())?;
+        if !self.drcp_enabled {
+            self.process_message(&mut LogoffMessage::new())?;
+        }
         self.send_message(&mut EofMessage::new())?;
         self.transport.close()
     }
@@ -800,6 +832,7 @@ impl Client {
             connect_message.protocol_flags,
         );
         self.transport.set_full_packet_size();
+        self.drcp_enabled = description.uses_drcp();
         Ok(())
     }
 
@@ -878,6 +911,12 @@ impl Client {
             }
             self.process_message(&mut RollbackMessage::new())?;
         }
+        if self.drcp_enabled && !self.drcp_establish_session {
+            let deauthenticate = self.pool_id.is_empty();
+            let mut message = SessionReleaseMessage::new(deauthenticate);
+            self.send_message(&mut message)?;
+            self.drcp_establish_session = true;
+        }
         Ok(())
     }
 
@@ -921,9 +960,6 @@ impl Client {
                 ExecuteMessage::new(statement, params, parse_only);
             let mut response = self.process_message(&mut message)?;
             response.complete_values(self, client_ref, statement)?;
-            if statement.requires_define() {
-                statement.clear_requires_define();
-            }
             Ok(response)
         }
     }
@@ -1008,6 +1044,16 @@ impl Client {
         self.caps.runtime_caps()
     }
 
+    /// Returns the serial number of the connection to the database.
+    pub(crate) fn get_serial_num(&self) -> usize {
+        self.serial_num
+    }
+
+    /// Returns the session id of the connection to the database.
+    pub(crate) fn get_session_id(&self) -> usize {
+        self.session_id
+    }
+
     /// Gets a statement from the cache or creates (and possibly caches) a new
     /// one and returns it.
     pub(crate) fn get_statement(
@@ -1035,9 +1081,9 @@ impl Client {
     ) -> Result<Arc<crate::DbObjectType>, Error> {
         // Discovery needs both mutable cache access and the locked client for
         // SQL.
-        let mut cache = mem::take(&mut self.dbobject_type_cache);
+        let mut cache = mem::take(&mut self.db_object_type_cache);
         let result = cache.get_type(self, client_ref, name);
-        self.dbobject_type_cache = cache;
+        self.db_object_type_cache = cache;
         result
     }
 
@@ -1056,10 +1102,11 @@ impl Client {
             read_buf: Vec::with_capacity(BUF_BASE_CAPACITY),
             write_buf: Vec::with_capacity(BUF_BASE_CAPACITY),
             combo_key: None,
-            dbobject_type_cache: DbObjectTypeCache::default(),
+            db_object_type_cache: DbObjectTypeCache::default(),
             charset_id: 0,
             ncharset_id: 0,
             statement_cache: StatementCache::new(cache_size),
+            drcp_enabled: false,
             drcp_establish_session: false,
             in_request: false,
             override_ttc_field_version: 0,
@@ -1077,6 +1124,8 @@ impl Client {
             pool_id,
             temp_lobs_to_close: Vec::new(),
             db_timezone_offset: OracleIntervalDS::default(),
+            session_id: 0,
+            serial_num: 0,
         }
     }
 
@@ -1107,6 +1156,8 @@ impl Client {
                 constants::TTC_SESSION_STATE_REQUEST_BEGIN;
             self.in_request = true;
         }
+        self.session_id = auth_message.get_session_id();
+        self.serial_num = auth_message.get_serial_num();
         Ok(db_info)
     }
 

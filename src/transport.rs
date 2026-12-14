@@ -38,7 +38,9 @@ use std::os::windows::io::AsRawSocket;
 use std::cmp::min;
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
+use std::io::Read;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::path::Path;
@@ -82,8 +84,9 @@ impl LowLevelTransport {
                     | io::ErrorKind::BrokenPipe
                     | io::ErrorKind::NotConnected
                     | io::ErrorKind::UnexpectedEof
-            ) {
-                *socket = None;
+            ) && let Some(mut stream) = socket.take()
+            {
+                let _ = stream.shutdown();
             }
             err.into()
         })

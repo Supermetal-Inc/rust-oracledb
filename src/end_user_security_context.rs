@@ -35,7 +35,8 @@
 use std::collections::HashMap;
 
 use crate::error::Error;
-use crate::json::{JsonValue, encode_oson};
+use crate::json::JsonValue;
+use crate::json::encode_oson;
 use crate::secret_value::SecretValue;
 
 // end user security context constants
@@ -206,7 +207,7 @@ impl EndUserSecurityContextBuilder {
             );
         }
 
-        let oson_bytes = encode_oson(&JsonValue::JsonObject(payload));
+        let oson_bytes = encode_oson(&JsonValue::JsonObject(payload))?;
         if oson_bytes.len() > MAX_END_USER_SECURITY_CONTEXT_LENGTH {
             return Err(Error::invalid_end_user_security_context_length(
                 oson_bytes.len(),

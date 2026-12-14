@@ -41,9 +41,9 @@ use std::sync::{Arc, Mutex};
 use crate::bind_params::BindParameters;
 use crate::config::Config;
 use crate::cursor::Cursor;
+use crate::db_object::DbObjectType;
 use crate::db_type::DbType;
 use crate::db_value::ToDbValue;
-use crate::dbobject::DbObjectType;
 use crate::end_user_security_context::EndUserSecurityContext;
 use crate::error::Error;
 use crate::exec_result::ExecBatchResult;
@@ -202,6 +202,11 @@ impl Connection {
         self.get_impl()?.get_type(name)
     }
 
+    /// Returns the instance ID used to connect to the database.
+    pub fn instance_id(&self) -> Result<usize, Error> {
+        Ok(self.get_impl()?.get_instance_id())
+    }
+
     /// Returns the instance name used to connect to the database.
     pub fn instance_name(&self) -> Result<&str, Error> {
         Ok(self.get_impl()?.get_instance_name())
@@ -295,7 +300,7 @@ impl Connection {
 
     /// Returns the serial number of the connection to the database.
     pub fn serial_num(&self) -> Result<usize, Error> {
-        Ok(self.get_impl()?.get_serial_num())
+        self.get_impl()?.get_serial_num()
     }
 
     /// Returns the service name used to connect to the database.
@@ -305,7 +310,7 @@ impl Connection {
 
     /// Returns the session id of the connection to the database.
     pub fn session_id(&self) -> Result<usize, Error> {
-        Ok(self.get_impl()?.get_session_id())
+        self.get_impl()?.get_session_id()
     }
 
     /// Sets the action associated with the connection. This is the same as

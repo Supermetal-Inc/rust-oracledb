@@ -1,4 +1,4 @@
-# <a name="releasenotes"></a> rust-oracledb Release Notes
+# <a name="releasenotes"></a> 19. rust-oracledb Release Notes
 
 ## rust-oracledb 26.0.0-beta.7 (TBD)
 
@@ -10,7 +10,8 @@
     [issue 89](https://github.com/oracle/rust-oracledb/issues/89)).
 1.  Added [PoolConfig::set_proxy_user()](crate::PoolConfig::set_proxy_user())
     and improved documentation for
-    [Config::set_user()](crate::Config::set_user()) as recommended
+    [Config::set_credentials()](crate::Config::set_credentials()) as
+    recommended
     ([issue 92](https://github.com/oracle/rust-oracledb/issues/92)).
 1.  [ExecResult::rows_affected()](crate::ExecResult::rows_affected())
     and
@@ -23,10 +24,26 @@
     to accept `impl Into<BindParameters>>` like their equivalents on
     [Connection](crate::Connection)
     ([issue 94](https://github.com/oracle/rust-oracledb/issues/94)).
+1.  Added [Connection::instance_id()](crate::Connection::instance_id()) since
+    that is necessary when killing sessions on RAC database instances.
 1.  Added internal authentication type and removed ``Config::set_user()``,
     ``Config::set_password()`` and ``Config::set_new_password()`` in favor of
     [Config::set_credentials()](crate::Config::set_credentials()) and
     [Config::set_new_credentials()](crate::Config::set_new_credentials()).
+1.  Split ``DbCollection`` into [AssociativeArray](crate::AssociativeArray),
+    [Varray](crate::Varray) and [NestedTable](crate::NestedTable), with signed
+    keys for associative arrays and unsigned positions for other collections.
+1.  [DbObject](crate::DbObject), the collection types and
+    [Metadata](crate::Metadata) now use method ``db_object_type()``
+    instead of ``object_type()`` as before for consistency. The return type is
+    now always a reference and the method on the ``Metadata`` struct no longer
+    returns an error.
+1.  Database errors that result in a dead connection are now consistently
+    returned as
+    [ErrorKind::DeadConnection](crate::ErrorKind::DeadConnection) and the
+    transport is closed so that subsequent attempts to use the connection will
+    fail consistently.
+1.  Reduced the number of panics by returning errors intead.
 1.  Errors are now returned instead of panicking for unknown packet types,
     non-numeric error codes in refuse packets and requests for Native Network
     Encryption and Data Integrity (NNE)
@@ -34,6 +51,10 @@
 1.  Correct writing null boolean and DbObject values to the database.
 1.  Ensure that REF cursors use the full execute (and fetch) RPC instead of the
     simple fetch RPC as some older databases require this.
+1.  An error ([ErrorKind::EmptyStatement](crate::ErrorKind::EmptyStatement)) is
+    now returned when executing a statement that has no SQL text and no
+    associated cursor instead of panicking
+    ([issue 43](https://github.com/oracle/rust-oracledb/issues/43)).
 1.  Use `debug_struct()` for `Error` so that the cause is not lost when
     debugging errors
     ([issue 76](https://github.com/oracle/rust-oracledb/issues/76)).
@@ -41,6 +62,13 @@
     connection when `min_connections` or `connection_increment` was greater
     than one
     ([issue 97](https://github.com/oracle/rust-oracledb/issues/97)).
+1.  Fixed bug which kept DRCP servers busy after connections were returned to
+    a client pool
+    ([issue 98](https://github.com/oracle/rust-oracledb/issues/98)).
+1.  Fixed bug that prevented correct fetching of rows containing LOBs when the
+    table is truncated, dropped and recreated or otherwise invalidated
+    ([issue 106](https://github.com/oracle/rust-oracledb/issues/106)).
+1.  Upgraded `arrow-array` and `arrow-schema` dependencies to version 60.2.0.
 
 
 ## rust-oracledb 26.0.0-beta.6 (November 12, 2026)

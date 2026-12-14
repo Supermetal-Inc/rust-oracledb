@@ -47,9 +47,9 @@ mod connection;
 mod constants;
 mod cursor;
 mod db_info;
+mod db_object;
 mod db_type;
 mod db_value;
-mod dbobject;
 mod end_user_security_context;
 mod error;
 mod exec_result;
@@ -81,10 +81,12 @@ pub use crate::config::Config;
 pub use crate::config::PoolConfig;
 pub use crate::connection::{CancellationHandle, Connection};
 pub use crate::cursor::Cursor;
+pub use crate::db_object::AssociativeArray;
+pub use crate::db_object::DbObject;
+pub use crate::db_object::DbObjectType;
+pub use crate::db_object::NestedTable;
+pub use crate::db_object::Varray;
 pub use crate::db_type::DbType;
-pub use crate::dbobject::DbCollection;
-pub use crate::dbobject::DbObject;
-pub use crate::dbobject::DbObjectType;
 pub use crate::end_user_security_context::EndUserSecurityContext;
 pub use crate::end_user_security_context::EndUserSecurityContextBuilder;
 pub use crate::error::Error;
@@ -322,6 +324,7 @@ pub mod guide {
     #![doc = include_str!("../doc/table_of_contents.md")]
     #![doc = include_str!("../doc/introduction.md")]
     #![doc = include_str!("../doc/connection_handling.md")]
+    #![doc = include_str!("../doc/authentication_methods.md")]
     #![doc = include_str!("../doc/sql_execution.md")]
     #![doc = include_str!("../doc/plsql_execution.md")]
     #![doc = include_str!("../doc/bind.md")]
