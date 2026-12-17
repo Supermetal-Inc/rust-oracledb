@@ -52,6 +52,7 @@ pub enum ErrorKind {
     EndUserSecurityContextRequiresTcps,
     IfileCycleDetected(String, String),
     IntegerTooLarge(usize, usize),
+    InternalError(String),
     InvalidBindName(String),
     InvalidColumnIndex(usize),
     InvalidColumnName(String),
@@ -150,7 +151,14 @@ impl From<std::io::Error> for Error {
             || e.kind() == std::io::ErrorKind::TimedOut
         {
             Error::new(ErrorKind::CallTimeoutExceeded, None)
-        } else if e.kind() == std::io::ErrorKind::UnexpectedEof {
+        } else if matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::UnexpectedEof
+        ) {
             Error::new(ErrorKind::DeadConnection, Some(Box::new(e)))
         } else {
             Error::new(ErrorKind::StreamOperation, Some(Box::new(e)))
@@ -166,6 +174,18 @@ impl From<std::str::Utf8Error> for Error {
 
 impl From<std::num::TryFromIntError> for Error {
     fn from(e: std::num::TryFromIntError) -> Error {
+        Self::new(ErrorKind::NumericConversion, Some(Box::new(e)))
+    }
+}
+
+impl From<std::num::ParseFloatError> for Error {
+    fn from(e: std::num::ParseFloatError) -> Error {
+        Self::new(ErrorKind::NumericConversion, Some(Box::new(e)))
+    }
+}
+
+impl From<std::num::ParseIntError> for Error {
+    fn from(e: std::num::ParseIntError) -> Error {
         Self::new(ErrorKind::NumericConversion, Some(Box::new(e)))
     }
 }
@@ -256,6 +276,9 @@ impl fmt::Display for Error {
                 "internal error: read integer of length {actual_size} when \
                  expecting an integer of no more than length {max_size}"
             )?,
+            ErrorKind::InternalError(error) => {
+                write!(fmt, "internal error: {error}",)?
+            }
             ErrorKind::InvalidBindName(name) => write!(
                 fmt,
                 "no bind placeholder named \":{name}\" was found \
@@ -600,6 +623,10 @@ impl Error {
         Error::new(ErrorKind::IntegerTooLarge(max_size, actual_size), None)
     }
 
+    pub(crate) fn internal_error(message: impl Into<String>) -> Error {
+        Error::new(ErrorKind::InternalError(message.into()), None)
+    }
+
     pub(crate) fn invalid_bind_name(name: &str) -> Error {
         Error::new(ErrorKind::InvalidBindName(name.to_string()), None)
     }
@@ -759,8 +786,8 @@ impl Error {
         Error::new(ErrorKind::NotConnected, None)
     }
 
-    pub(crate) fn not_implemented(feature: String) -> Error {
-        Error::new(ErrorKind::NotImplemented(feature), None)
+    pub(crate) fn not_implemented(feature: impl Into<String>) -> Error {
+        Error::new(ErrorKind::NotImplemented(feature.into()), None)
     }
 
     pub(crate) fn operation_not_supported_on_bfile() -> Error {

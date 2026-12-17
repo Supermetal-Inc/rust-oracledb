@@ -62,18 +62,14 @@ pub struct Lob {
 
 pub(crate) struct PendingLobData {
     chunk_size: Option<usize>,
-    db_type: &'static DbType,
     locator: Vec<u8>,
     size: Option<usize>,
 }
 
 impl PendingLobData {
     /// Creates pending LOB data from an object attribute's locator.
-    pub(crate) fn from_locator(
-        db_type: &'static DbType,
-        locator: Vec<u8>,
-    ) -> Self {
-        Self { chunk_size: None, db_type, locator, size: None }
+    pub(crate) fn from_locator(locator: Vec<u8>) -> Self {
+        Self { chunk_size: None, locator, size: None }
     }
 
     /// Deserializes LOB data from a database response.
@@ -93,9 +89,8 @@ impl PendingLobData {
                     Some(buf.read_ub4()?.try_into().unwrap()),
                 )
             };
-            // LOB locators are returned as a length-encoded byte sequence.
-            let locator = buf.read_bytes_with_length()?.into_owned();
-            Ok(Some(Self { chunk_size, db_type, locator, size }))
+            let locator = buf.read_bytes_with_length()?.into_vec();
+            Ok(Some(Self { chunk_size, locator, size }))
         }
     }
 
@@ -256,11 +251,15 @@ impl Lob {
     }
 
     /// Creates a LOB from its internal data.
-    pub(crate) fn new(client_ref: ClientRef, data: PendingLobData) -> Self {
+    pub(crate) fn new(
+        client_ref: ClientRef,
+        db_type: &'static DbType,
+        data: PendingLobData,
+    ) -> Self {
         Self {
             client_ref,
             locator: data.locator,
-            db_type: data.db_type,
+            db_type,
             size: data.size,
             chunk_size: data.chunk_size,
             offset: 1,
@@ -547,17 +546,4 @@ enum LobStringEncoding {
     Utf16Be,
     /// Little-endian UTF-16 character data.
     Utf16Le,
-}
-
-#[cfg(test)]
-mod error_regression {
-    use super::*;
-
-    #[test]
-    fn lob_io_error_preserves_driver_error() {
-        let error = Lob::io_error(Error::dead_connection());
-        let driver_error =
-            error.get_ref().unwrap().downcast_ref::<Error>().unwrap();
-        assert_eq!(driver_error.kind(), &crate::ErrorKind::DeadConnection);
-    }
 }

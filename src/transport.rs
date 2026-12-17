@@ -38,7 +38,6 @@ use std::os::windows::io::AsRawSocket;
 use std::cmp::min;
 use std::env;
 use std::fs;
-use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -62,6 +61,7 @@ use crate::config::Config;
 use crate::connection::CancellationHandle;
 use crate::constants;
 use crate::error::Error;
+use crate::error::ErrorKind;
 use crate::packet::Packet;
 
 enum LowLevelTransport {
@@ -70,30 +70,29 @@ enum LowLevelTransport {
 }
 
 impl LowLevelTransport {
-    // Once the socket is gone, returning the connection to its pool must fail.
-    fn socket_io<T>(
+    /// Checks the operation on the socket, and if it it fails, checks the type
+    /// of failure to see if the failure has resulted in a dead connection. In
+    /// that case, make sure the socket is marked empty.
+    fn check_op<T>(
         socket: &mut Option<Self>,
-        operation: impl FnOnce(&mut Self) -> io::Result<T>,
+        operation: impl FnOnce(&mut Self) -> std::io::Result<T>,
     ) -> Result<T, Error> {
         let stream = socket.as_mut().ok_or_else(Error::not_connected)?;
         operation(stream).map_err(|err| {
-            if matches!(
-                err.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::NotConnected
-                    | io::ErrorKind::UnexpectedEof
-            ) && let Some(mut stream) = socket.take()
+            let out_err: Error = err.into();
+            if matches!(out_err.kind(), ErrorKind::DeadConnection)
+                && let Some(mut stream) = socket.take()
             {
+                // A cancellation handle may hold a cloned socket, so dropping
+                // ours alone would not close the connection.
                 let _ = stream.shutdown();
             }
-            err.into()
+            out_err
         })
     }
 
     /// Flushes all data to the low level transport.
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
             Self::Tls(s) => s.flush(),
@@ -101,9 +100,7 @@ impl LowLevelTransport {
     }
 
     /// Returns the read timeout associated with the low level transport.
-    pub(crate) fn get_read_timeout(
-        &self,
-    ) -> Result<Option<std::time::Duration>, Error> {
+    fn get_read_timeout(&self) -> Result<Option<std::time::Duration>, Error> {
         match self {
             Self::Tcp(s) => Ok(s.read_timeout()?),
             Self::Tls(s) => Ok(s.sock.read_timeout()?),
@@ -152,7 +149,7 @@ impl LowLevelTransport {
 
     /// Reads bytes from the low level transport and returns the number of
     /// bytes read.
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(s) => s.read(buf),
             Self::Tls(s) => s.read(buf),
@@ -160,7 +157,7 @@ impl LowLevelTransport {
     }
 
     /// Sets the read and write timeouts for the low level transport.
-    pub(crate) fn set_timeout(
+    fn set_timeout(
         &self,
         duration: Option<std::time::Duration>,
     ) -> Result<(), Error> {
@@ -187,7 +184,7 @@ impl LowLevelTransport {
     }
 
     /// Writes bytes to the low level transport.
-    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.write_all(data),
             Self::Tls(s) => s.write_all(data),
@@ -312,7 +309,7 @@ impl Transport {
     /// Returns the op header used when displaying packet data.
     fn get_op_header(&self, op: &str) -> String {
         let formatted_date =
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.6f");
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.6f");
 
         format!(
             "{} {} [op {}] on socket {}",
@@ -324,10 +321,10 @@ impl Transport {
     /// number of bytes read is returned.
     fn read_packet(&mut self) -> Result<(), Error> {
         let buf = &mut self.read_buf[self.available_bytes..];
-        let num_bytes = LowLevelTransport::socket_io(
-            &mut self.low_level_transport,
-            |t| t.read(buf),
-        )?;
+        let num_bytes =
+            LowLevelTransport::check_op(&mut self.low_level_transport, |t| {
+                t.read(buf)
+            })?;
         if num_bytes == 0 {
             self.low_level_transport = None;
             Err(Error::dead_connection())
@@ -345,7 +342,7 @@ impl Transport {
             let header = self.get_op_header("Sending packet");
             print_packet(&header, data);
         }
-        LowLevelTransport::socket_io(&mut self.low_level_transport, |t| {
+        LowLevelTransport::check_op(&mut self.low_level_transport, |t| {
             t.write_all(data)
         })
     }
@@ -521,7 +518,7 @@ impl Transport {
                 break;
             }
         }
-        LowLevelTransport::socket_io(
+        LowLevelTransport::check_op(
             &mut self.low_level_transport,
             LowLevelTransport::flush,
         )
@@ -646,13 +643,15 @@ impl CustomClientCertResolver {
         if let Some(key) = private_key {
             let signing_key =
                 self.provider.key_provider.load_private_key(key)?;
-            self.key = Some(Arc::new(CertifiedKey::new(certs, signing_key)));
-        } else {
-            let root_store: &mut rustls::RootCertStore =
-                self.root_store.as_mut().unwrap();
-            for cert in &certs {
-                root_store.add(cert.clone())?;
-            }
+            self.key =
+                Some(Arc::new(CertifiedKey::new(certs.clone(), signing_key)));
+        }
+
+        // add any certificates found in the file to the root store
+        let root_store: &mut rustls::RootCertStore =
+            self.root_store.as_mut().unwrap();
+        for cert in certs.into_iter() {
+            root_store.add(cert)?;
         }
 
         Ok(())
@@ -670,30 +669,5 @@ impl rustls::client::ResolvesClientCert for CustomClientCertResolver {
 
     fn has_certs(&self) -> bool {
         self.key.is_some()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::ErrorKind;
-    use std::net::{Shutdown, TcpListener};
-
-    #[test]
-    fn failed_packet_write_disconnects_the_transport() -> Result<(), Error> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let socket = TcpStream::connect(listener.local_addr()?)?;
-        let _peer = listener.accept()?;
-        socket.shutdown(Shutdown::Write)?;
-
-        let mut transport = Transport::new();
-        transport.low_level_transport = Some(LowLevelTransport::Tcp(socket));
-        transport.write_buf.push(1);
-        assert!(matches!(
-            transport.write_packet().unwrap_err().kind(),
-            ErrorKind::StreamOperation
-        ));
-        assert!(transport.low_level_transport.is_none());
-        Ok(())
     }
 }

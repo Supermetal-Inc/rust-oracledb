@@ -65,6 +65,7 @@ mod pool;
 mod read_buffer;
 mod response;
 mod row;
+mod row_sink;
 mod rowid;
 mod secret_value;
 mod statement;
@@ -72,6 +73,7 @@ mod test_config;
 mod transport;
 mod utils;
 mod vector;
+mod wire_value;
 mod write_buffer;
 
 // public structs
@@ -335,6 +337,7 @@ pub mod guide {
     #![doc = include_str!("../doc/json_data_type.md")]
     #![doc = include_str!("../doc/interval_data_type.md")]
     #![doc = include_str!("../doc/vector_data_type.md")]
+    #![doc = include_str!("../doc/objects.md")]
     #![doc = include_str!("../doc/arrow.md")]
     #![doc = include_str!("../doc/ha.md")]
     #![doc = include_str!("../doc/globalization.md")]

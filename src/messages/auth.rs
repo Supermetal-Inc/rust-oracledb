@@ -32,6 +32,7 @@
 // -----------------------------------------------------------------------------
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use aes::cipher::BlockModeDecrypt;
 use aes::cipher::BlockModeEncrypt;
@@ -39,6 +40,7 @@ use aes::cipher::KeyIvInit;
 use aes::cipher::block_padding::NoPadding;
 use base64ct::Encoding;
 use rand::RngExt;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject;
 use sha2::Digest;
@@ -148,7 +150,7 @@ impl AuthMessage {
         let peer_addr = transport.peer_addr()?;
         let auth_header = format!(
             "date: {}\n(request-target): {}\nhost: {}:{}",
-            chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT"),
+            jiff::Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S GMT"),
             description.service_name(),
             peer_addr.ip(),
             peer_addr.port()
@@ -158,9 +160,11 @@ impl AuthMessage {
         // build signature required for IAM authentication
         let key = PrivateKeyDer::from_pem_slice(&private_key)
             .map_err(|e| Error::private_key_invalid(e.to_string()))?;
-        let builder = rustls::ClientConfig::builder();
-        let signing_key = builder
-            .crypto_provider()
+        let provider =
+            CryptoProvider::get_default().cloned().unwrap_or_else(|| {
+                Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+            });
+        let signing_key = provider
             .key_provider
             .load_private_key(key)
             .map_err(|e| Error::private_key_invalid(e.to_string()))?;
@@ -339,8 +343,7 @@ impl AuthMessage {
                 _ => crate::enquote_literal(&value),
             }
         } else {
-            let offset_seconds =
-                chrono::Local::now().offset().local_minus_utc();
+            let offset_seconds = jiff::ZonedDateTime::now().offset().seconds();
             let tz_hour = offset_seconds / 3600;
             let tz_minute = (offset_seconds - (tz_hour * 3600)) / 60;
             if tz_hour < 0 || tz_minute < 0 {
@@ -578,8 +581,8 @@ impl Message for AuthMessage {
     ) -> Result<(), Error> {
         let num_params = buf.read_ub2()?;
         for _ in 0..num_params {
-            let key = buf.read_utf8_with_double_length()?.to_string();
-            let value = buf.read_utf8_with_double_length()?.to_string();
+            let key = buf.read_bytes_with_double_length()?.into_string()?;
+            let value = buf.read_bytes_with_double_length()?.into_string()?;
             let flags = buf.read_ub4()?;
             if key == "AUTH_VFR_DATA" {
                 if !matches!(

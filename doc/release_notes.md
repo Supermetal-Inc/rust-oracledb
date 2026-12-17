@@ -1,13 +1,19 @@
-# <a name="releasenotes"></a> 19. rust-oracledb Release Notes
+# <a name="releasenotes"></a> 20. rust-oracledb Release Notes
 
-## rust-oracledb 26.0.0-beta.7 (TBD)
+## rust-oracledb 26.0.0-beta.7 (December 17, 2026)
 
 1.  Added support for [token authentication](#tokenauth)
     ([issue 3](https://github.com/oracle/rust-oracledb/issues/3)).
+1.  Added support for end-user security contexts without an end-user identity
+    and for sending context hashes on subsequent round trips when supported by
+    the database
+    ([issue 60](https://github.com/oracle/rust-oracledb/issues/60)).
 1.  Improved performance by reducing the number of copies made and by keeping
     track of successfully decoded TTC messages
     ([issue 73](https://github.com/oracle/rust-oracledb/issues/73) and
     [issue 89](https://github.com/oracle/rust-oracledb/issues/89)).
+1.  Improved performance of fetching data into Arrow arrays
+    ([issue 85](https://github.com/oracle/rust-oracledb/issues/85)).
 1.  Added [PoolConfig::set_proxy_user()](crate::PoolConfig::set_proxy_user())
     and improved documentation for
     [Config::set_credentials()](crate::Config::set_credentials()) as
@@ -24,12 +30,24 @@
     to accept `impl Into<BindParameters>>` like their equivalents on
     [Connection](crate::Connection)
     ([issue 94](https://github.com/oracle/rust-oracledb/issues/94)).
+1.  Timestamp constructors now validate inputs and return `Result`
+    ([issue 99](https://github.com/oracle/rust-oracledb/issues/99)).
+1.  Replaced internal Chrono usage with Jiff.  Chrono conversions require the
+    optional `chrono` feature and use `TryFrom`
+    ([issue 102](https://github.com/oracle/rust-oracledb/issues/102)).
 1.  Added [Connection::instance_id()](crate::Connection::instance_id()) since
     that is necessary when killing sessions on RAC database instances.
 1.  Added internal authentication type and removed ``Config::set_user()``,
     ``Config::set_password()`` and ``Config::set_new_password()`` in favor of
     [Config::set_credentials()](crate::Config::set_credentials()) and
     [Config::set_new_credentials()](crate::Config::set_new_credentials()).
+1.  Added Arrow fetch support for Oracle `INTERVAL YEAR TO MONTH` and
+    `INTERVAL DAY TO SECOND` as `MonthDayNano` intervals by default.
+1.  Added new variants for [BindParameters](crate::BindParameters) for use with
+    a single row of parameters (named or positional).
+1.  Added
+    [PoolConfig::from_connection_config()](crate::PoolConfig::from_connection_config())
+    as a convenience when a connection configuration is already available.
 1.  Split ``DbCollection`` into [AssociativeArray](crate::AssociativeArray),
     [Varray](crate::Varray) and [NestedTable](crate::NestedTable), with signed
     keys for associative arrays and unsigned positions for other collections.
@@ -43,7 +61,12 @@
     [ErrorKind::DeadConnection](crate::ErrorKind::DeadConnection) and the
     transport is closed so that subsequent attempts to use the connection will
     fail consistently.
-1.  Reduced the number of panics by returning errors intead.
+1.  Database errors now include the help url when displayed or debugged and can
+    be accessed via [DbError::help_url()](crate::DbError::help_url()).
+1.  Reduced the number of panics by returning errors instead.
+1.  A wallet containing a private key now also uses the certificates as trust
+    anchors
+    ([issue 25](https://github.com/oracle/rust-oracledb/issues/25)).
 1.  Errors are now returned instead of panicking for unknown packet types,
     non-numeric error codes in refuse packets and requests for Native Network
     Encryption and Data Integrity (NNE)
@@ -68,7 +91,12 @@
 1.  Fixed bug that prevented correct fetching of rows containing LOBs when the
     table is truncated, dropped and recreated or otherwise invalidated
     ([issue 106](https://github.com/oracle/rust-oracledb/issues/106)).
-1.  Upgraded `arrow-array` and `arrow-schema` dependencies to version 60.2.0.
+1.  Fixed bug that caused a pool to return a dead connection
+    ([issue 111](https://github.com/oracle/rust-oracledb/issues/111)).
+1.  Fixed bugs that prevented fetching CLOB and BLOB columns from REF cursors
+    as values or LOB locators
+    ([issue 113](https://github.com/oracle/rust-oracledb/issues/113)).
+1.  Updated dependencies to latest released versions.
 
 
 ## rust-oracledb 26.0.0-beta.6 (November 12, 2026)

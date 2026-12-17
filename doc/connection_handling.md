@@ -779,18 +779,33 @@ An End-User Security Context payload can contain the following values:
 To create an End-User Security Context payload, call
 [EndUserSecurityContext::new()](crate::EndUserSecurityContext::new) or
 [EndUserSecurityContext::builder()](crate::EndUserSecurityContext::builder)
-with an [EndUserIdentity](crate::EndUserIdentity) value and a database access
-token.
+with a required, nonempty database access token. By default, no end-user
+identity is included:
+
+```rust
+let context = oracledb::EndUserSecurityContext::new(database_access_token)?;
+```
+
+This payload omits the end-user token, name, and context identifier. Optional
+identity, data roles and attributes can be supplied through the builder using
+`.end_user_identity()`, `.data_roles()` and `.attributes()` respectively.
+
+On databases that advertise security context hash support, the driver sends
+the full context and its hash on the first round trip after setting a context.
+Subsequent round trips send the hash, plus attributes when supplied. Setting
+the context again causes the full context to be sent again. This optimization
+is automatic and applies to external token identities and contexts containing
+only a database token. Database-managed end-user identities and databases that
+do not advertise hash support continue to receive the full context.
 
 For an end-user managed by an external IAM system, use
 [EndUserIdentity::Token](crate::EndUserIdentity::Token). The token must be
 issued by the external identity provider. For example:
 
 ```rust
-let context = oracledb::EndUserSecurityContext::new(
-    oracledb::EndUserIdentity::Token(end_user_token),
-    database_access_token,
-)?;
+let context = oracledb::EndUserSecurityContext::builder(database_access_token)
+    .end_user_identity(oracledb::EndUserIdentity::Token(end_user_token))
+    .build()?;
 ```
 
 For an end-user locally managed in Oracle Database, use
@@ -799,25 +814,23 @@ the end-user name with `name` and, optionally, an end-user context identifier
 with `key`. For example:
 
 ```rust
-let context = oracledb::EndUserSecurityContext::new(
-    oracledb::EndUserIdentity::DatabaseUser {
+let context = oracledb::EndUserSecurityContext::builder(database_access_token)
+    .end_user_identity(oracledb::EndUserIdentity::DatabaseUser {
         name: "app_end_user".to_string(),
         key: None,
-    },
-    database_access_token,
-)?;
+    })
+    .build()?;
 ```
 
 The optional key value can be used to pass the end-user context identifier:
 
 ```rust
-let context = oracledb::EndUserSecurityContext::new(
-    oracledb::EndUserIdentity::DatabaseUser {
+let context = oracledb::EndUserSecurityContext::builder(database_access_token)
+    .end_user_identity(oracledb::EndUserIdentity::DatabaseUser {
         name: "app_end_user".to_string(),
         key: Some("end_user_context_id".to_string()),
-    },
-    database_access_token,
-)?;
+    })
+    .build()?;
 ```
 
 If the end-user security context payload needs to include data roles and
@@ -840,10 +853,8 @@ attributes.insert(
 
 // Create an end-user security context payload with an IAM-managed
 // end-user token, optional data roles, and optional attributes
-let context = oracledb::EndUserSecurityContext::builder(
-    oracledb::EndUserIdentity::Token(end_user_token),
-    database_access_token,
-)
+let context = oracledb::EndUserSecurityContext::builder(database_access_token)
+.end_user_identity(oracledb::EndUserIdentity::Token(end_user_token))
 .data_roles(vec![
     "hcm_role".to_string()
 ])
@@ -1048,6 +1059,12 @@ it are needed:
 - `tnsnames.ora` - Maps TNS Aliases used for application connection strings to
   your database services.
 - `ewallet.pem` - Enables SSL/TLS connections. Keep this file secure.
+  Certificates in this file are used to validate the database's server
+  certificate, even when the file contains a private key. If the file contains
+  a private key, rust-oracledb also uses the key and its certificates to
+  authenticate your application to the database server.
+
+Rust-oracledb does not support `cwallet.sso`.
 
 If you do not have a PEM file, see [Create a PEM File](#createpem).
 
@@ -1123,16 +1140,20 @@ let connection = oracledb::connect(config)?;
 You must set the
 [Config::set_wallet_location()](crate::Config::set_wallet_location) method to
 the directory containing the `ewallet.pem` file extracted from the
-[wallet.zip](#getwallet) file. The other files, including `tnsnames.ora`, are
+[wallet.zip](#getwallet) file. Rust-oracledb reads the TLS certificates and any
+private key from this PEM file. The other files, including `tnsnames.ora`, are
 not needed when you use the Easy Connect syntax.
+
+Certificates in `ewallet.pem` are used to verify the database server’s
+certificate, including when the wallet contains a private key.
 
 The wallet password needs to be passed as a connection parameter.
 
 #### <a name="createpem"></a> 2.11.2.5 Creating a PEM File
 
-For mutual TLS in rust-oracledb mode, the certificate must be Privacy Enhanced
-Mail (PEM) format. If you are using Oracle Autonomous Database, your wallet zip
-file will already include a PEM file.
+For mutual TLS in rust-oracledb mode, wallet certificates and any private key
+must be in Privacy Enhanced Mail (PEM) format. If you are using Oracle
+Autonomous Database, your wallet zip file will already include a PEM file.
 
 If you are using Oracle Autonomous Database and
 your wallet zip file does not already include a PEM file, then you can convert
@@ -1145,8 +1166,9 @@ openssl pkcs12 -in ewallet.p12 -out wallet.pem
 
 Once the PEM file has been created, you can use it by passing its directory
 location in the
-[Config::set_wallet_location()](crate::Config::set_wallet_location).
-
+[Config::set_wallet_location()](crate::Config::set_wallet_location). The PEM
+file may contain a private key. Keep it secure and limit access to authorized
+users.
 
 [AWR]: https://www.oracle.com/pls/topic/lookup?ctx=dblatest&id=GUID-56AEF38E-9400-427B-A818-EDEC145F7ACD
 [configure-naming-methods]: https://www.oracle.com/pls/topic/lookup?ctx=dblatest&id=GUID-E5358DEA-D619-4B7B-A799-3D2F802500F1
