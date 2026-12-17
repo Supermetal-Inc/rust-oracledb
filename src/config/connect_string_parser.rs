@@ -60,6 +60,11 @@ fn is_network_keyword_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'
 }
 
+/// Characters shared by Easy Connect service and instance names.
+fn is_service_name_char(ch: char) -> bool {
+    is_network_keyword_char(ch) || matches!(ch, '-' | '$' | '#')
+}
+
 /// Parses a descriptor key from the connect string which is subsequently
 /// converted to lowercase.
 fn parse_descriptor_key(parser: &mut Parser) -> Result<String, Error> {
@@ -171,11 +176,9 @@ fn parse_easy_connect_hosts(
     None
 }
 
-/// Parses the instance name from an easy connect string. This is expected
-/// to be a slash followd by a series of alphanumeric characters, dashes,
-/// underscores or periods.
+/// Parses the slash-prefixed instance name from an Easy Connect string.
 fn parse_easy_connect_instance_name(parser: &mut Parser) -> Option<String> {
-    parser.parse_token_with_sep(is_network_keyword_char, '/')
+    parser.parse_token_with_sep(is_service_name_char, '/')
 }
 
 /// Parses the port number from the easy connect string. This consists of
@@ -219,12 +222,12 @@ fn parse_easy_connect_protocol(parser: &mut Parser) -> Option<String> {
                 if text.is_empty() {
                     return None;
                 } else {
-                    return Some(text.into());
+                    return Some(text.to_ascii_lowercase());
                 }
             }
         } else if !found_colon
             && num_sep_chars == 0
-            && (ch.is_alphabetic() || ch == '-' || ch == '_')
+            && (ch.is_ascii_alphabetic() || ch == '-' || ch == '_')
         {
             num_protocol_chars += 1;
         } else {
@@ -241,11 +244,9 @@ fn parse_easy_connect_server_type(parser: &mut Parser) -> Option<String> {
     parser.parse_token_with_sep(|ch| ch.is_ascii_alphabetic(), ':')
 }
 
-/// Parses the service name from an easy connect string. This is expected
-/// to be a slash followd by a series of alphanumeric characters, dashes,
-/// underscores or periods.
+/// Parses the slash-prefixed service name from an Easy Connect string.
 fn parse_easy_connect_service_name(parser: &mut Parser) -> Option<String> {
-    parser.parse_token_with_sep(is_network_keyword_char, '/')
+    parser.parse_token_with_sep(is_service_name_char, '/')
 }
 
 /// Attempts to parse an easy connect string from the connect string. This
@@ -311,14 +312,18 @@ pub(crate) fn parse_connect_string(
         Ok(Some(description_list))
     } else {
         let result = parse_easy_connect_string(&mut parser);
-        if result.is_none() && !allow_none_return {
-            Err(Error::invalid_connect_string(
+        if let Some(description_list) = &result {
+            if parser.peek_char().is_some() {
+                return Err(parser.parse_error());
+            }
+            description_list.validate(parser.source())?;
+        } else if !allow_none_return {
+            return Err(Error::invalid_connect_string(
                 connect_string,
                 "invalid easy connect string or full descriptor",
-            ))
-        } else {
-            Ok(result)
+            ));
         }
+        Ok(result)
     }
 }
 
@@ -351,7 +356,9 @@ pub(crate) fn parse_redirect_data(
     if top_node.key != "address" {
         return Err(Error::invalid_redirect(redirect_data));
     }
-    Address::new_from_node(&top_node)
+    let address = Address::new_from_node(&top_node)?;
+    address.validate(redirect_data)?;
+    Ok(address)
 }
 
 /// Returns a string that has sanitized the input so that it fits the

@@ -154,6 +154,16 @@ impl Address {
         self.protocol.as_deref().unwrap_or("tcp")
     }
 
+    pub(crate) fn validate(&self, connect_string: &str) -> Result<(), Error> {
+        match self.protocol() {
+            "tcp" | "tcps" => Ok(()),
+            _ => Err(Error::invalid_connect_string(
+                connect_string,
+                "expected tcp or tcps protocol",
+            )),
+        }
+    }
+
     /// Sets the port to the given value.
     pub(crate) fn set_port(&mut self, port: Option<u16>) {
         self.port = port;
@@ -263,6 +273,9 @@ impl AddressList {
                 connect_string,
                 "address_list has no child address",
             ));
+        }
+        for address in &self.addresses {
+            address.validate(connect_string)?;
         }
         Ok(())
     }

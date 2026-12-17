@@ -143,6 +143,23 @@ fn test_3301(
          (INSTANCE_NAME=instance_3302)(SERVER=pooled))\
          (SECURITY=(SSL_SERVER_DN_MATCH=ON)))"
 )]
+#[case(
+    "TCPS://db:1522/sales-prod",
+    "(DESCRIPTION=(ADDRESS=(PROTOCOL=tcps)(HOST=db)(PORT=1522))\
+         (CONNECT_DATA=(SERVICE_NAME=sales-prod))\
+         (SECURITY=(SSL_SERVER_DN_MATCH=ON)))"
+)]
+#[case(
+    "TcP://db/sales-prod.example:dedicated/node-1",
+    "(DESCRIPTION=(ADDRESS=(PROTOCOL=tcp)(HOST=db)(PORT=1521))\
+         (CONNECT_DATA=(SERVICE_NAME=sales-prod.example)\
+         (INSTANCE_NAME=node-1)(SERVER=dedicated)))"
+)]
+#[case(
+    "//db:1521/sales-prod$1#2",
+    "(DESCRIPTION=(ADDRESS=(PROTOCOL=tcp)(HOST=db)(PORT=1521))\
+         (CONNECT_DATA=(SERVICE_NAME=sales-prod$1#2)))"
+)]
 // full descriptor with address immediately under description
 #[case(
     "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=host_3302)(PORT=3302))\
@@ -208,6 +225,11 @@ fn test_3302(
 }
 
 #[rstest]
+#[case("tls://db/sales")]
+#[case("(DESCRIPTION=(ADDRESS=(PROTOCOL=TLS)(HOST=db)))")]
+#[case("//db/sales!prod")]
+#[case("//db/sales?retry_count=3")]
+#[case("//db/sales/node-1/extra")]
 // missing equals sign
 #[case("(NOT_VALID)")]
 // no top node of "description_list" or "description"
