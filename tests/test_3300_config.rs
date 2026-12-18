@@ -225,6 +225,7 @@ fn test_3302(
 }
 
 #[rstest]
+#[case("//édb.invalid:1521/sales")]
 #[case("tls://db/sales")]
 #[case("(DESCRIPTION=(ADDRESS=(PROTOCOL=TLS)(HOST=db)))")]
 #[case("//db/sales!prod")]
@@ -309,4 +310,54 @@ fn test_3306() -> Result<(), oracledb::Error> {
     let err = oracledb::connect(config).unwrap_err();
     assert!(matches!(err.kind(), oracledb::ErrorKind::AuthRequiresTcps));
     Ok(())
+}
+
+#[test]
+fn tcps_required_on_all_addresses() -> Result<(), oracledb::Error> {
+    let tcps = "(ADDRESS=(PROTOCOL=TCPS)(HOST=primary))";
+    let tcp = "(ADDRESS=(HOST=standby))";
+    for (cs, expected) in [
+        ("TCPS://db/sales".to_string(), true),
+        ("//db/sales".to_string(), false),
+        (format!("(DESCRIPTION=(ADDRESS_LIST={tcps}{tcps}))"), true),
+        (format!("(DESCRIPTION=(ADDRESS_LIST={tcps}{tcp}))"), false),
+        (
+            format!(
+                "(DESCRIPTION_LIST=(DESCRIPTION={tcps})(DESCRIPTION={tcp}))"
+            ),
+            false,
+        ),
+    ] {
+        let config = oracledb::Config::default().set_connect_string(&cs)?;
+        assert_eq!(config.uses_only_tcps(), expected, "{cs}");
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_unsupported_certificate_names() {
+    for key in ["SSL_SERVER_CERT_DN", "TLS_SERVER_CERT_DN"] {
+        let cs = format!(
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db))\
+             (SECURITY=(SSL_SERVER_DN_MATCH=ON)({key}=\"CN=db\")))"
+        );
+        let err =
+            oracledb::Config::default().set_connect_string(&cs).unwrap_err();
+        assert!(matches!(err.kind(), oracledb::ErrorKind::NotImplemented(_)));
+    }
+}
+
+#[test]
+fn invalid_timeout_is_a_configuration_error() {
+    for value in ["-1", "NaN", "inf", "1e100"] {
+        let cs = format!(
+            "(DESCRIPTION=(TRANSPORT_CONNECT_TIMEOUT={value})(ADDRESS=(HOST=db)))"
+        );
+        let err =
+            oracledb::Config::default().set_connect_string(&cs).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            oracledb::ErrorKind::InvalidDescriptorNode(..)
+        ));
+    }
 }

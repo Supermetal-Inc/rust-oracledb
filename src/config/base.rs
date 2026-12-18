@@ -62,6 +62,18 @@ pub struct Config {
 }
 
 impl Config {
+    /// Returns true if every configured address requires TLS, including
+    /// standby addresses and addresses resolved from a TNS alias.
+    pub fn uses_only_tcps(&self) -> bool {
+        self.description_list.as_ref().is_some_and(|list| {
+            list.descriptions
+                .iter()
+                .flat_map(|desc| &desc.address_lists)
+                .flat_map(|list| &list.addresses)
+                .all(|address| address.protocol() == "tcps")
+        })
+    }
+
     /// Returns the authentication type to use for authenticating with the
     /// database.
     pub(crate) fn get_auth_type(&self) -> &AuthType {

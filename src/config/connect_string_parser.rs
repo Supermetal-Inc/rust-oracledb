@@ -48,11 +48,7 @@ const NETWORK_NAME_SPECIAL_CHARS: [char; 21] = [
 
 /// Returns whether a character belongs to a valid host name.
 fn is_host_name_char(ch: char) -> bool {
-    ch.is_alphabetic()
-        || ch.is_ascii_digit()
-        || ch == '-'
-        || ch == '_'
-        || ch == '.'
+    ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.'
 }
 
 /// Returns whether a character belongs to a valid network keyword.
@@ -317,7 +313,7 @@ pub(crate) fn parse_connect_string(
                 return Err(parser.parse_error());
             }
             description_list.validate(parser.source())?;
-        } else if !allow_none_return {
+        } else if !allow_none_return || connect_string.contains('/') {
             return Err(Error::invalid_connect_string(
                 connect_string,
                 "invalid easy connect string or full descriptor",
@@ -449,10 +445,12 @@ impl Node {
             } else {
                 (text_value.as_str(), 1.0)
             };
-        match seconds_text.trim_end().parse::<f64>() {
-            Ok(value) => Ok(Duration::from_secs_f64(value * multiplier)),
-            Err(_) => Err(self.invalid_value("duration")),
-        }
+        let seconds = seconds_text
+            .trim_end()
+            .parse::<f64>()
+            .map_err(|_| self.invalid_value("duration"))?;
+        Duration::try_from_secs_f64(seconds * multiplier)
+            .map_err(|_| self.invalid_value("duration"))
     }
 
     /// Returns the node as a pool purity value, or an error if the node refers

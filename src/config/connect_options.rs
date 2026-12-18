@@ -290,6 +290,7 @@ pub(crate) struct Description {
     retry_count: Option<u32>,
     retry_delay: Option<Duration>,
     sdu: Option<u32>,
+    pub(crate) connect_timeout: Option<Duration>,
     transport_connect_timeout: Option<Duration>,
     service_name: Option<String>,
     instance_name: Option<String>,
@@ -304,7 +305,6 @@ pub(crate) struct Description {
     ssl_server_dn_match: Option<bool>,
     use_tcp_fast_open: Option<bool>,
     use_sni: Option<bool>,
-    ssl_server_cert_dn: Option<String>,
     wallet_location: Option<String>,
     pub(crate) address_lists: Vec<AddressList>,
 }
@@ -404,7 +404,11 @@ impl Description {
         if let Some(sdu) = self.sdu {
             parts.push(format!("(SDU={})", sdu));
         }
-        if let Some(duration) = self.transport_connect_timeout {
+        for (name, duration) in [
+            ("CONNECT_TIMEOUT", self.connect_timeout),
+            ("TRANSPORT_CONNECT_TIMEOUT", self.transport_connect_timeout),
+        ] {
+            let Some(duration) = duration else { continue };
             let seconds = duration.as_secs_f64();
             let value = if seconds.fract() != 0.0 {
                 format!("{} ms", duration.as_millis())
@@ -413,7 +417,7 @@ impl Description {
             } else {
                 format!("{}", duration.as_secs())
             };
-            parts.push(format!("(TRANSPORT_CONNECT_TIMEOUT={})", value));
+            parts.push(format!("({name}={value})"));
         }
         let mut uses_tcps = false;
         for address_list in self.address_lists.iter() {
@@ -434,9 +438,6 @@ impl Description {
         let mut parts = Vec::<String>::new();
         if self.ssl_server_dn_match() {
             parts.push("(SSL_SERVER_DN_MATCH=ON)".into());
-        }
-        if let Some(ssl_server_cert_dn) = self.ssl_server_cert_dn.as_ref() {
-            parts.push(format!("(SSL_SERVER_CERT_DN={})", ssl_server_cert_dn));
         }
         if let Some(wallet_location) = self.wallet_location.as_ref() {
             parts.push(format!("(MY_WALLET_DIRECTORY={})", wallet_location));
@@ -537,6 +538,9 @@ impl Description {
             "source_route" => {
                 self.source_route = Some(node.as_bool()?);
             }
+            "connect_timeout" => {
+                self.connect_timeout = Some(node.as_duration()?);
+            }
             "transport_connect_timeout" => {
                 self.transport_connect_timeout = Some(node.as_duration()?);
             }
@@ -551,8 +555,10 @@ impl Description {
     /// Processes nodes in the SECURITY section of a full descriptor.
     fn process_security_nodes(&mut self, node: &Node) -> Result<(), Error> {
         match node.key() {
-            "ssl_server_cert_dn" => {
-                self.ssl_server_cert_dn = Some(node.as_str()?);
+            "ssl_server_cert_dn" | "tls_server_cert_dn" => {
+                return Err(Error::not_implemented(
+                    "full server certificate DN matching (SSL_SERVER_CERT_DN or TLS_SERVER_CERT_DN)",
+                ));
             }
             "ssl_server_dn_match" => {
                 self.ssl_server_dn_match = Some(node.as_bool()?);
@@ -622,6 +628,7 @@ impl Description {
             retry_count: None,
             retry_delay: None,
             sdu: None,
+            connect_timeout: None,
             transport_connect_timeout: None,
             service_name: None,
             instance_name: None,
@@ -636,7 +643,6 @@ impl Description {
             ssl_server_dn_match: None,
             use_tcp_fast_open: None,
             use_sni: None,
-            ssl_server_cert_dn: None,
             wallet_location: None,
             address_lists: Vec::<AddressList>::new(),
         }

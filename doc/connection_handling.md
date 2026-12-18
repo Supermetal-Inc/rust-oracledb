@@ -19,11 +19,8 @@ rust-oracledb:
   [Pool::acquire()](crate::Pool::acquire) can be called to obtain a connection
   from a pool.
 
-Many connection behaviors can be controlled by rust-oracledb
-connection options. Other settings can be configured in an
-[Optional Oracle Net Configuration file](#optnetfile). These include limiting
-the amount of time that opening a connection can take, or enabling
-[network encryption](#netencrypt).
+Use connection options or a [connect descriptor](#conndescriptor) to set
+timeouts and select [network encryption](#netencrypt).
 
 ## <a name="basicconfig"></a> 2.1 Create a Basic Configuration
 
@@ -133,6 +130,12 @@ Syntax is shown in the [Database Net Services Reference][conn-descriptor-desc].
 Only connect descriptor parameters recognized by rust-oracledb are parsed and
 used. Unrecognized `DESCRIPTION`, `CONNECT_DATA`, `ADDRESS`, `ADDRESS_LIST`,
 and `SECURITY` parameters are ignored and are not passed to the database.
+
+Use `CONNECT_TIMEOUT` to bound login for each IP address after name
+resolution. The budget includes the TCP connection, TLS negotiation,
+listener redirects and authentication. For example, `(CONNECT_TIMEOUT=5)`
+allows five seconds. `TRANSPORT_CONNECT_TIMEOUT` limits only the TCP dial.
+Neither option limits queries on an established connection.
 
 ### <a name="netservice"></a> 2.2.3 TNS Aliases for Connection Strings
 
@@ -909,9 +912,16 @@ let config = oracledb::Config::default()
 
 ## <a name="netencrypt"></a> 2.9 Securely Encrypting Network Traffic to Oracle Database
 
-Rust-oracledb supports TLS connections when using TCPS-style connection strings
-or descriptors. For encrypted traffic, use TCPS/TLS configuration where
-supported.
+Use TCPS on every address, including standby listeners. Check the parsed
+configuration with [Config::uses_only_tcps()](crate::Config::uses_only_tcps).
+The driver verifies the certificate chain and host name. It rejects
+`SSL_SERVER_CERT_DN` and `TLS_SERVER_CERT_DN` because full distinguished
+name matching is unsupported.
+
+When migrating from OCI, check whether TCP sessions use Oracle Native
+Network Encryption. Rust-oracledb cannot negotiate it. A listener that
+requests encryption can accept a plaintext session. A listener that
+requires native encryption can reject the connection.
 
 See the [Oracle Database Security Guide][oracle-db-security-guide] for more
 configuration information.
@@ -1104,34 +1114,16 @@ for row in rows {
 
 #### <a name="easyconnectadb"></a> 2.11.2.4 Using the Easy Connect Syntax with Oracle Autonomous Database
 
-This section discuss the parameters for mTLS connection.
-
-The mapping from the cloud [tnsnames.ora](#optnetfile) entries to an Easy
-Connect string is:
-
-```text
-protocol://host:port/service_name?wallet_location=/my/dir&retry_count=N&retry_delay=N
-```
-
-For example, if your `tnsnames.ora` file had an entry:
-
-```text
-cjjson_high = (description=(retry_count=20)(retry_delay=3)
-    (address=(protocol=tcps)(port=1522)
-    (host=xxx.oraclecloud.com))
-    (connect_data=(service_name=abc_cjjson_high.adb.oraclecloud.com))
-    (security=(ssl_server_cert_dn="CN=xxx.oraclecloud.com,O=Oracle Corporation,L=Redwood City,ST=California,C=US")))
-```
-
-Then your applications can connect using the connection string:
+For mTLS with host name verification, supply the wallet separately.
+If your service requires full certificate DN matching, Easy Connect
+cannot enforce that requirement.
 
 ```rust
-let cs = "tcps://xxx.oraclecloud.com:1522/abc_cjjson_high.adb.oraclecloud.com?\
-    wallet_location=/Users/cjones/Cloud/CJJSON&retry_count=20&retry_delay=3";
-
-let config = Config::default()
+let config = oracledb::Config::default()
     .set_credentials("hr", userpwd)
-    .set_connect_string(cs)?;
+    .set_wallet_location("/Users/cjones/Cloud/CJJSON")
+    .set_wallet_password(&wp)
+    .set_connect_string("tcps://xxx.oraclecloud.com:1522/abc_cjjson_high.adb.oraclecloud.com")?;
 
 // Establish the connection
 let connection = oracledb::connect(config)?;

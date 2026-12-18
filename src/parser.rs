@@ -133,20 +133,19 @@ impl Parser<'_> {
         &mut self,
         f: fn(char) -> bool,
     ) -> Option<String> {
-        let mut num_chars = 0;
+        let start = self.temp_pos;
         while let Some(ch) = self.peek_char() {
             if !f(ch) {
                 break;
             }
             self.temp_pos += ch.len_utf8();
-            num_chars += 1;
         }
-        if num_chars == 0 {
+        if self.temp_pos == start {
             self.restore_pos();
             None
         } else {
-            let text = self.save_pos();
-            Some(text[text.len() - num_chars..].into())
+            self.save_pos();
+            Some(self.source[start..self.pos].into())
         }
     }
 

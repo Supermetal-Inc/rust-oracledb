@@ -35,7 +35,7 @@ use std::mem;
 use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::bind_params::BindParameters;
 use crate::config::Address;
@@ -220,6 +220,7 @@ impl Client {
                 },
                 Err(err) => {
                     return if err.is_call_timeout_exceeded()
+                        && !self.transport.has_login_deadline()
                         && !self.ending_request
                     {
                         self.recover_from_error(err, buf, resp)
@@ -804,7 +805,9 @@ impl Client {
         for option in options.iter() {
             match option.connect(self) {
                 Ok(_) => {
-                    return self.connect_phase_two(option.description());
+                    let info = self.connect_phase_two(option.description())?;
+                    self.transport.finish_login()?;
+                    return Ok(info);
                 }
                 Err(err) => {
                     result = Err(err);
@@ -824,8 +827,26 @@ impl Client {
         address: &Address,
         description: &Description,
     ) -> Result<(), Error> {
+        let deadline = description
+            .connect_timeout
+            .filter(|d| !d.is_zero())
+            .map(|d| {
+                Instant::now().checked_add(d).ok_or_else(|| {
+                    Error::invalid_descriptor_node(
+                        "connect_timeout".into(),
+                        "duration".into(),
+                    )
+                })
+            })
+            .transpose()?;
         let timeout = description.transport_connect_timeout(&self.config);
         let connect_tcp = |ip: SocketAddr| {
+            let timeout = if let Some(deadline) = deadline {
+                let left = crate::transport::remaining(deadline)?;
+                Some(timeout.map_or(left, |t| t.min(left)))
+            } else {
+                timeout
+            };
             match timeout {
                 Some(timeout) => TcpStream::connect_timeout(&ip, timeout),
                 None => TcpStream::connect(ip),
@@ -833,7 +854,7 @@ impl Client {
             .map_err(Error::from)
         };
         let stream = connect_tcp(sock_addr)?;
-        self.transport.connect(stream, address, &self.config)?;
+        self.transport.connect(stream, address, &self.config, deadline)?;
         self.transport.set_max_packet_size(description.sdu() as usize);
         let mut address = address.clone();
         let mut connect_data = connect_data.to_string();
@@ -858,6 +879,7 @@ impl Client {
                         new_stream,
                         &address,
                         &self.config,
+                        deadline,
                     )?;
                     connect_message = ConnectMessage::new(
                         &connect_data,
@@ -1449,6 +1471,7 @@ fn stalled_rollback_discards_session_on_call_timeout() -> Result<(), Error> {
         stream,
         &Address::new(None, None),
         &client.config,
+        None,
     )?;
     client.transport.set_max_packet_size(8192);
     client.set_call_timeout(Some(Duration::from_millis(100)))?;
@@ -1465,5 +1488,24 @@ fn stalled_rollback_discards_session_on_call_timeout() -> Result<(), Error> {
     server.join().unwrap();
     assert!(error.is_call_timeout_exceeded(), "{error}");
     assert!(client.get_call_timeout().is_err());
+    Ok(())
+}
+
+#[test]
+fn descriptor_deadline_bounds_listener_response() -> Result<(), Error> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let config = Config::default().set_credentials("test", "test").set_connect_string(
+        &format!("(DESCRIPTION=(CONNECT_TIMEOUT=100ms)(ADDRESS=(HOST=127.0.0.1)(PORT={port}))(CONNECT_DATA=(SERVICE_NAME=test)))")
+    )?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut client = Client::new(config, String::new());
+        let _ = tx.send(client.connect().map(|_| ()));
+    });
+    let result = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("listener deadline expired");
+    assert!(result.unwrap_err().is_call_timeout_exceeded());
     Ok(())
 }

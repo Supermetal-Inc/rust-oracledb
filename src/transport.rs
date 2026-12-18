@@ -38,13 +38,13 @@ use std::os::windows::io::AsRawSocket;
 use std::cmp::min;
 use std::env;
 use std::fs;
-use std::io::Read;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use pkcs8::DecodePrivateKey;
 use rustls::ClientConfig as TlsClientConfig;
@@ -64,12 +64,55 @@ use crate::error::Error;
 use crate::error::ErrorKind;
 use crate::packet::Packet;
 
+// Apply the remaining login budget at the socket, including reads and
+// writes performed internally by rustls during a handshake.
+struct Socket {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            self.stream.set_read_timeout(Some(remaining(deadline)?))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            self.stream.set_write_timeout(Some(remaining(deadline)?))?;
+        }
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+pub(crate) fn remaining(deadline: Instant) -> io::Result<std::time::Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
 enum LowLevelTransport {
-    Tcp(TcpStream),
-    Tls(Box<TlsStream<TlsClientConnection, TcpStream>>),
+    Tcp(Socket),
+    Tls(Box<TlsStream<TlsClientConnection, Socket>>),
 }
 
 impl LowLevelTransport {
+    fn socket(&self) -> &Socket {
+        match self {
+            Self::Tcp(s) => s,
+            Self::Tls(s) => &s.sock,
+        }
+    }
+
     /// Checks the operation on the socket, and if it it fails, checks the type
     /// of failure to see if the failure has resulted in a dead connection. In
     /// that case, make sure the socket is marked empty.
@@ -101,10 +144,7 @@ impl LowLevelTransport {
 
     /// Returns the read timeout associated with the low level transport.
     fn get_read_timeout(&self) -> Result<Option<std::time::Duration>, Error> {
-        match self {
-            Self::Tcp(s) => Ok(s.read_timeout()?),
-            Self::Tls(s) => Ok(s.sock.read_timeout()?),
-        }
+        Ok(self.socket().stream.read_timeout()?)
     }
 
     /// Neogtiate TLS
@@ -122,7 +162,12 @@ impl LowLevelTransport {
         }
         let tls_config = resolver.get_tls_config()?;
         let tls_server_name: rustls::pki_types::ServerName =
-            server_name.to_string().try_into().unwrap();
+            server_name.to_string().try_into().map_err(|_| {
+                Error::invalid_connect_string(
+                    server_name,
+                    "invalid TLS server name",
+                )
+            })?;
         let conn = rustls::ClientConnection::new(
             Arc::new(tls_config),
             tls_server_name,
@@ -141,10 +186,7 @@ impl LowLevelTransport {
     /// Returns the address of the database to which the low level transport is
     /// connected.
     fn peer_addr(&self) -> Result<SocketAddr, Error> {
-        match self {
-            Self::Tcp(s) => Ok(s.peer_addr()?),
-            Self::Tls(s) => Ok(s.sock.peer_addr()?),
-        }
+        Ok(self.socket().stream.peer_addr()?)
     }
 
     /// Reads bytes from the low level transport and returns the number of
@@ -161,17 +203,14 @@ impl LowLevelTransport {
         &self,
         duration: Option<std::time::Duration>,
     ) -> Result<(), Error> {
-        let stream = match self {
-            Self::Tcp(s) => s,
-            Self::Tls(s) => &s.sock,
-        };
+        let stream = &self.socket().stream;
         stream.set_read_timeout(duration)?;
         Ok(stream.set_write_timeout(duration)?)
     }
 
     /// Shuts down the low-level transport.
     fn shutdown(&mut self) -> Result<(), Error> {
-        let stream = match self {
+        let socket = match self {
             Self::Tcp(s) => s,
             Self::Tls(s) => {
                 s.conn.send_close_notify();
@@ -179,7 +218,7 @@ impl LowLevelTransport {
                 &mut s.sock
             }
         };
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        let _ = socket.stream.shutdown(std::net::Shutdown::Both);
         Ok(())
     }
 
@@ -282,10 +321,10 @@ impl Transport {
     /// Extracts a packet from the data that has been received from the
     /// database. If insufficient bytes have been read, None is returned which
     /// signals that the caller should wait for some more bytes to be received.
-    fn extract_packet(&mut self) -> Option<usize> {
+    fn extract_packet(&mut self) -> Result<Option<usize>, Error> {
         // insufficient bytes to read the packet size
         if self.available_bytes <= 4 {
-            return None;
+            return Ok(None);
         }
 
         // determine packet size and see if enough bytes are available to read
@@ -297,13 +336,26 @@ impl Transport {
             let buf = &self.read_buf[0..2];
             u16::from_be_bytes(buf.try_into().unwrap()) as usize
         };
+        let packet_type = self.read_buf[4];
+        if packet_size < Packet::header_size(packet_type)
+            || (packet_type == constants::PACKET_TYPE_MARKER
+                && packet_size < 11)
+            || packet_size > self.read_buf.len()
+        {
+            self.low_level_transport = None;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Oracle Net packet length",
+            )
+            .into());
+        }
         if self.available_bytes < packet_size {
-            return None;
+            return Ok(None);
         }
 
         // all of the bytes are available so return the packet size
         self.used_bytes = packet_size;
-        Some(packet_size)
+        Ok(Some(packet_size))
     }
 
     /// Returns the op header used when displaying packet data.
@@ -350,14 +402,12 @@ impl Transport {
     pub(crate) fn cancellation_handle(
         &self,
     ) -> Result<CancellationHandle, Error> {
-        let stream = match self
+        let stream = &self
             .low_level_transport
             .as_ref()
             .ok_or_else(Error::not_connected)?
-        {
-            LowLevelTransport::Tcp(stream) => stream,
-            LowLevelTransport::Tls(stream) => &stream.sock,
-        };
+            .socket()
+            .stream;
         Ok(CancellationHandle::new(
             stream.try_clone()?,
             Arc::clone(&self.cancelled),
@@ -387,14 +437,40 @@ impl Transport {
         stream: TcpStream,
         address: &Address,
         config: &Config,
+        deadline: Option<Instant>,
     ) -> Result<(), Error> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(None)?;
+        // A failed listener may have sent only part of its response.
+        self.available_bytes = 0;
+        self.used_bytes = 0;
+        self.full_packet_size = false;
         self.socket_num = get_socket_num(&stream);
-        self.low_level_transport = Some(LowLevelTransport::Tcp(stream));
+        self.low_level_transport =
+            Some(LowLevelTransport::Tcp(Socket { stream, deadline }));
         if address.protocol() == "tcps" {
             self.negotiate_tls(address.host(), config)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_login_deadline(&self) -> bool {
+        self.low_level_transport
+            .as_ref()
+            .is_some_and(|t| t.socket().deadline.is_some())
+    }
+
+    pub(crate) fn finish_login(&mut self) -> Result<(), Error> {
+        let transport = self
+            .low_level_transport
+            .as_mut()
+            .ok_or_else(Error::not_connected)?;
+        let socket = match transport {
+            LowLevelTransport::Tcp(s) => s,
+            LowLevelTransport::Tls(s) => &mut s.sock,
+        };
+        if let Some(deadline) = socket.deadline.take() {
+            remaining(deadline)?;
+            transport.set_timeout(None)?;
         }
         Ok(())
     }
@@ -468,7 +544,7 @@ impl Transport {
             self.used_bytes = 0;
         }
         loop {
-            if let Some(packet_size) = self.extract_packet() {
+            if let Some(packet_size) = self.extract_packet()? {
                 let packet_buf = &self.read_buf[0..packet_size];
                 if self.print_packets {
                     self.op_num += 1;
@@ -673,5 +749,77 @@ impl rustls::client::ResolvesClientCert for CustomClientCertResolver {
 
     fn has_certs(&self) -> bool {
         self.key.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    fn connect(
+        transport: &mut Transport,
+        deadline: Option<Instant>,
+    ) -> Result<TcpStream, Error> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let socket = TcpStream::connect(listener.local_addr()?)?;
+        let (peer, _) = listener.accept()?;
+        transport.connect(
+            socket,
+            &Address::new(None, None),
+            &Config::default(),
+            deadline,
+        )?;
+        transport.set_max_packet_size(8192);
+        Ok(peer)
+    }
+
+    #[test]
+    fn failover_discards_incomplete_response() -> Result<(), Error> {
+        let mut transport = Transport::new();
+        let mut peer = connect(&mut transport, None)?;
+        peer.write_all(&[0])?;
+        drop(peer);
+        assert!(transport.receive_packet().is_err());
+        let mut next = connect(&mut transport, None)?;
+        next.write_all(&[0, 8, 0, 0, constants::PACKET_TYPE_ACCEPT, 0, 0, 0])?;
+        assert_eq!(
+            transport.receive_packet()?.packet_type(),
+            constants::PACKET_TYPE_ACCEPT
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_short_packet_headers() {
+        for (len, kind) in [
+            (0, constants::PACKET_TYPE_ACCEPT),
+            (9, constants::PACKET_TYPE_DATA),
+            (10, constants::PACKET_TYPE_MARKER),
+        ] {
+            let mut transport = Transport::new();
+            transport.set_max_packet_size(8192);
+            transport.read_buf[1] = len;
+            transport.read_buf[4] = kind;
+            transport.available_bytes = 11;
+            assert!(transport.extract_packet().is_err());
+        }
+    }
+
+    #[test]
+    fn login_timeout_does_not_apply_to_queries() -> Result<(), Error> {
+        let mut transport = Transport::new();
+        let mut peer = connect(
+            &mut transport,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )?;
+        peer.write_all(&[0, 8, 0, 0, constants::PACKET_TYPE_ACCEPT, 0, 0, 0])?;
+        transport.receive_packet()?;
+        assert!(transport.get_read_timeout()?.is_some());
+        transport.finish_login()?;
+        assert!(!transport.has_login_deadline());
+        assert!(transport.get_read_timeout()?.is_none());
+        Ok(())
     }
 }
