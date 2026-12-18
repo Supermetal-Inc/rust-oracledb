@@ -347,6 +347,7 @@ pub(crate) fn parse_connect_string_or_lookup_alias(
 /// containing the address to which the client is to be redirected.
 pub(crate) fn parse_redirect_data(
     redirect_data: &str,
+    require_tls: bool,
 ) -> Result<Address, Error> {
     let mut parser = Parser::new(redirect_data);
     if !parser.next_char_matches('(') {
@@ -358,6 +359,9 @@ pub(crate) fn parse_redirect_data(
     }
     let address = Address::new_from_node(&top_node)?;
     address.validate(redirect_data)?;
+    if require_tls && address.protocol() != "tcps" {
+        return Err(Error::invalid_redirect(redirect_data));
+    }
     Ok(address)
 }
 
@@ -532,4 +536,16 @@ impl Node {
         }
         Ok(())
     }
+}
+
+#[test]
+fn redirect_preserves_tls() {
+    for target in ["(ADDRESS=(HOST=db))", "(ADDRESS=(PROTOCOL=TCP)(HOST=db))"]
+    {
+        assert!(parse_redirect_data(target, true).is_err());
+        assert!(parse_redirect_data(target, false).is_ok());
+    }
+    let tls = "(ADDRESS=(PROTOCOL=TCPS)(HOST=db))";
+    assert_eq!(parse_redirect_data(tls, true).unwrap().protocol(), "tcps");
+    assert!(parse_redirect_data(tls, false).is_ok());
 }

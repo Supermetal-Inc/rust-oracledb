@@ -572,7 +572,11 @@ impl CustomClientCertResolver {
 
     /// Returns the TLS configuration to use when connecting to the database.
     fn get_tls_config(mut self) -> Result<TlsClientConfig, Error> {
-        let root_store = self.root_store.take().unwrap();
+        let mut root_store = self.root_store.take().unwrap();
+        // Include private CAs installed by the operator alongside public roots.
+        root_store.add_parsable_certificates(
+            rustls_native_certs::load_native_certs().certs,
+        );
         Ok(TlsClientConfig::builder_with_provider(self.provider.clone())
             .with_safe_default_protocol_versions()?
             .with_root_certificates(root_store)

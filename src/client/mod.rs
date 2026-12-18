@@ -35,6 +35,7 @@ use std::mem;
 use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::bind_params::BindParameters;
 use crate::config::Address;
@@ -102,6 +103,7 @@ pub struct Client {
     drcp_enabled: bool,
     drcp_establish_session: bool,
     in_request: bool,
+    ending_request: bool,
     override_ttc_field_version: u8,
     pending_error_num: usize,
     pending_action: Option<Vec<u8>>,
@@ -217,7 +219,9 @@ impl Client {
                     }
                 },
                 Err(err) => {
-                    return if err.is_call_timeout_exceeded() {
+                    return if err.is_call_timeout_exceeded()
+                        && !self.ending_request
+                    {
                         self.recover_from_error(err, buf, resp)
                     } else {
                         Err(err)
@@ -844,7 +848,10 @@ impl Client {
                 if let Some((before, after)) =
                     redirect_data.split_once('\u{0}')
                 {
-                    address = parse_redirect_data(before)?;
+                    address = parse_redirect_data(
+                        before,
+                        self.transport.uses_tls(),
+                    )?;
                     connect_data = after.to_string();
                     let new_stream = address.try_connect(connect_tcp)?;
                     self.transport.connect(
@@ -937,9 +944,23 @@ impl Client {
     /// security context and warnings, rolls back any open transactions and
     /// releases any session to the DRCP pool, if applicable.
     pub(crate) fn end_request(&mut self) -> Result<(), Error> {
+        // A session that cannot be reset will be discarded. Do not spend a
+        // second timeout trying to recover it or reset it again on drop.
+        const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+        let timeout = self.get_call_timeout()?.unwrap_or(CLEANUP_TIMEOUT);
+        self.set_call_timeout(Some(timeout.min(CLEANUP_TIMEOUT)))?;
+        self.ending_request = true;
+        let result = self.finish_request();
+        self.ending_request = false;
+        if result.is_err() {
+            let _ = self.transport.close();
+        }
+        result
+    }
+
+    fn finish_request(&mut self) -> Result<(), Error> {
         self.clear_end_user_security_context();
         self.last_warning = None;
-        self.transport.set_timeout(None)?;
         if self.in_request && self.pending_session_state != 0 {
             self.in_request = false;
         }
@@ -1223,6 +1244,7 @@ impl Client {
             drcp_enabled: false,
             drcp_establish_session: false,
             in_request: false,
+            ending_request: false,
             override_ttc_field_version: 0,
             pending_error_num: 0,
             pending_action: None,
@@ -1415,4 +1437,33 @@ impl Client {
             self.caps.supports_ttc_field_version(version)
         }
     }
+}
+
+#[test]
+fn stalled_rollback_discards_session_on_call_timeout() -> Result<(), Error> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let stream = TcpStream::connect(listener.local_addr()?)?;
+    let (peer, _) = listener.accept()?;
+    let mut client = Client::new(Config::default(), String::new());
+    client.transport.connect(
+        stream,
+        &Address::new(None, None),
+        &client.config,
+    )?;
+    client.transport.set_max_packet_size(8192);
+    client.set_call_timeout(Some(Duration::from_millis(100)))?;
+    client.transaction_in_progress = true;
+
+    // Bound the test even if cleanup accidentally clears the socket timeout.
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let _ = wait.recv_timeout(Duration::from_secs(2));
+        drop(peer);
+    });
+    let error = client.end_request().unwrap_err();
+    drop(done);
+    server.join().unwrap();
+    assert!(error.is_call_timeout_exceeded(), "{error}");
+    assert!(client.get_call_timeout().is_err());
+    Ok(())
 }

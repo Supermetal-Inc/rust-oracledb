@@ -87,18 +87,23 @@ impl Connection {
     /// Closes the connection and makes it unsable now instead of when the
     /// connection is dropped.
     pub fn close(&mut self) -> Result<(), Error> {
-        if let Some(handle) = self.cancellation.lock()?.take() {
-            handle.invalidate()?;
+        let handle = self.cancellation.get_mut()?.take();
+        let mut conn_impl =
+            self.conn_impl.take().ok_or_else(Error::not_connected)?;
+        let Some(pool) = self.pool_contents_ref.take() else {
+            if let Some(handle) = handle {
+                handle.invalidate()?;
+            }
+            return conn_impl.close();
+        };
+
+        // Keep the session busy and cancellable while rollback does I/O.
+        // Retire its handle before the pool can give it to another borrower.
+        let mut result = conn_impl.set_returned_to_pool();
+        if let Some(handle) = handle {
+            result = result.and(handle.invalidate());
         }
-        if let Some(pool_contents_ref) = self.pool_contents_ref.take() {
-            let mut pool_contents = pool_contents_ref.lock()?;
-            let conn_impl = self.conn_impl.take().unwrap();
-            pool_contents.return_connection(conn_impl)
-        } else if let Some(mut conn_impl) = self.conn_impl.take() {
-            conn_impl.close()
-        } else {
-            Err(Error::not_connected())
-        }
+        pool.lock()?.return_connection(conn_impl, result)
     }
 
     /// Establishes a standalone connection to the database and returns it.
