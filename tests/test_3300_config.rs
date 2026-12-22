@@ -348,6 +348,34 @@ fn reject_unsupported_certificate_names() {
 }
 
 #[test]
+fn reject_wallet_and_proxy_parameters() {
+    fn assert_rejected(cs: &str, key: &str, value: &str) {
+        let err =
+            oracledb::Config::default().set_connect_string(cs).unwrap_err();
+        assert!(matches!(err.kind(), oracledb::ErrorKind::NotImplemented(_)));
+        let message = err.to_string();
+        assert!(message.contains(&key.to_ascii_uppercase()));
+        assert!(!message.contains(value));
+    }
+
+    let address = "(ADDRESS=(PROTOCOL=TCPS)(HOST=db))";
+    for key in ["WALLET_LOCATION", "my_wallet_directory"] {
+        let path = "/private/wallet";
+        let cs = format!("(DESCRIPTION={address}(SECURITY=({key}={path})))");
+        assert_rejected(&cs, key, path);
+    }
+    for (key, value) in
+        [("Https_Proxy", "proxy.internal"), ("HTTPS_PROXY_PORT", "8080")]
+    {
+        let cs = format!(
+            "(DESCRIPTION={address}\
+             (ADDRESS=(PROTOCOL=TCPS)(HOST=standby)({key}={value})))"
+        );
+        assert_rejected(&cs, key, value);
+    }
+}
+
+#[test]
 fn invalid_timeout_is_a_configuration_error() {
     for value in ["-1", "NaN", "inf", "1e100"] {
         let cs = format!(

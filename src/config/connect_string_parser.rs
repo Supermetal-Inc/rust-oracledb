@@ -82,6 +82,18 @@ fn parse_descriptor_key_value_pair(
         return Err(parser.parse_error());
     }
     parser.skip_whitespace();
+    if matches!(
+        key.as_str(),
+        "wallet_location"
+            | "my_wallet_directory"
+            | "https_proxy"
+            | "https_proxy_port"
+    ) {
+        return Err(Error::not_implemented(format!(
+            "connect descriptor parameter {}",
+            key.to_ascii_uppercase()
+        )));
+    }
     let value = parse_descriptor_value(parser)?;
     Ok(Node { key, value })
 }

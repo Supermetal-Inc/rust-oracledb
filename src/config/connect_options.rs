@@ -50,8 +50,6 @@ pub(crate) struct Address {
     host: Option<String>,
     port: Option<u16>,
     protocol: Option<String>,
-    https_proxy: Option<String>,
-    https_proxy_port: Option<u16>,
 }
 
 impl Address {
@@ -68,12 +66,6 @@ impl Address {
             parts.push(format!("(HOST={})", host));
         }
         parts.push(format!("(PORT={})", self.port()));
-        if let Some(https_proxy) = self.https_proxy.as_ref() {
-            parts.push(format!("(HTTPS_PROXY={}", https_proxy));
-        }
-        if let Some(https_proxy_port) = self.https_proxy_port {
-            parts.push(format!("(HTTPS_PROXY_PORT={}", https_proxy_port));
-        }
         format!("(ADDRESS={})", parts.join(""))
     }
 
@@ -82,12 +74,6 @@ impl Address {
         match node.key() {
             "host" => {
                 self.host = Some(node.as_str()?);
-            }
-            "https_proxy" => {
-                self.https_proxy = Some(node.as_str()?);
-            }
-            "https_proxy_port" => {
-                self.https_proxy_port = Some(node.as_u16()?);
             }
             "port" => {
                 self.port = Some(node.as_u16()?);
@@ -126,13 +112,7 @@ impl Address {
         host: Option<String>,
         protocol: Option<String>,
     ) -> Address {
-        Address {
-            host,
-            port: None,
-            protocol,
-            https_proxy: None,
-            https_proxy_port: None,
-        }
+        Address { host, port: None, protocol }
     }
 
     /// Creates a new address from a full descriptor node and returns it.
@@ -305,7 +285,6 @@ pub(crate) struct Description {
     ssl_server_dn_match: Option<bool>,
     use_tcp_fast_open: Option<bool>,
     use_sni: Option<bool>,
-    wallet_location: Option<String>,
     pub(crate) address_lists: Vec<AddressList>,
 }
 
@@ -439,9 +418,6 @@ impl Description {
         if self.ssl_server_dn_match() {
             parts.push("(SSL_SERVER_DN_MATCH=ON)".into());
         }
-        if let Some(wallet_location) = self.wallet_location.as_ref() {
-            parts.push(format!("(MY_WALLET_DIRECTORY={})", wallet_location));
-        }
         format!("(SECURITY={})", parts.join(""))
     }
 
@@ -563,9 +539,6 @@ impl Description {
             "ssl_server_dn_match" => {
                 self.ssl_server_dn_match = Some(node.as_bool()?);
             }
-            "wallet_location" => {
-                self.wallet_location = Some(node.as_str()?);
-            }
             _ => {}
         }
         Ok(())
@@ -643,7 +616,6 @@ impl Description {
             ssl_server_dn_match: None,
             use_tcp_fast_open: None,
             use_sni: None,
-            wallet_location: None,
             address_lists: Vec::<AddressList>::new(),
         }
     }
