@@ -144,6 +144,7 @@ impl DbValue {
         wire_value: WireValue,
         client: &Client,
         metadata: &Metadata,
+        on_invalid_utf8: impl FnOnce() -> bool,
     ) -> Result<Self, Error> {
         match wire_value {
             WireValue::Array(array) => {
@@ -175,7 +176,14 @@ impl DbValue {
             }
             WireValue::Rowid(v) => Ok(Self::String(v.to_string())),
             WireValue::Text(v) => {
-                Ok(Self::String(String::from_utf8(v.into_vec())?))
+                let text = match String::from_utf8(v.into_vec()) {
+                    Ok(text) => text,
+                    Err(e) if on_invalid_utf8() => {
+                        String::from_utf8_lossy(e.as_bytes()).into_owned()
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                Ok(Self::String(text))
             }
             WireValue::Timestamp(v) => {
                 let mut value = OracleTimestamp::from_buf(&v);
@@ -217,9 +225,12 @@ impl DbValue {
     ) -> Result<Option<Self>, Error> {
         match wire_value {
             WireValue::Null => Ok(None),
-            _ => {
-                Ok(Some(Self::from_wire_value(wire_value, client, metadata)?))
-            }
+            _ => Ok(Some(Self::from_wire_value(
+                wire_value,
+                client,
+                metadata,
+                || false,
+            )?)),
         }
     }
 

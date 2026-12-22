@@ -300,3 +300,40 @@ fn explicit_national_character_bind(
     );
     Ok(())
 }
+
+#[rstest]
+fn lossy_utf8_is_scoped_to_selected_columns_and_query(
+    conn: oracledb::Connection,
+) -> Result<(), oracledb::Error> {
+    let charset: String = conn.query_row(
+        "select value from nls_database_parameters where parameter = 'NLS_CHARACTERSET'",
+        &[],
+    )?.get(0)?;
+    if charset != "AL32UTF8" {
+        common::skip_test(
+            "requires AL32UTF8 to return malformed bytes unchanged",
+        );
+        return Ok(());
+    }
+    let sql = "select 'valid', utl_raw.cast_to_varchar2(hextoraw('41FF42')) from dual";
+    for prefetch in [0, 2] {
+        let mut cursor = conn
+            .statement(sql)?
+            .prefetch_rows(prefetch)
+            .build()?
+            .query_with_lossy_utf8(&[], vec![1])?;
+        let mut row = cursor.next().unwrap()?;
+        assert_eq!(row.take::<String>(0)?, "valid");
+        assert_eq!(row.take::<String>(1)?, "A�B");
+        assert_eq!(cursor.first_lossy_utf8_column(), Some(1));
+    }
+    let error = conn
+        .statement(sql)?
+        .build()?
+        .query_with_lossy_utf8(&[], vec![0])
+        .unwrap_err();
+    assert!(matches!(error.kind(), oracledb::ErrorKind::InvalidEncodedString));
+    let error = conn.query_row(sql, &[]).unwrap_err();
+    assert!(matches!(error.kind(), oracledb::ErrorKind::InvalidEncodedString));
+    Ok(())
+}

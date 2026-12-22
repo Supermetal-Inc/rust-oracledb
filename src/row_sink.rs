@@ -182,6 +182,8 @@ pub(crate) trait RowSink {
 pub(crate) struct DefaultRowSink {
     core: RowSinkCore,
     rows: Vec<DbRow>,
+    pub(crate) lossy_utf8_columns: Vec<usize>,
+    pub(crate) first_lossy_utf8_column: Option<usize>,
     last_row: Option<DbRow>,
     pending_values: Vec<Option<PendingDbValue>>,
 }
@@ -197,6 +199,8 @@ impl DefaultRowSink {
         Self {
             core: RowSinkCore::new(),
             rows: Vec::new(),
+            lossy_utf8_columns: Vec::new(),
+            first_lossy_utf8_column: None,
             last_row: None,
             pending_values: Vec::new(),
         }
@@ -290,6 +294,13 @@ impl RowSink for DefaultRowSink {
                     column_data,
                     client,
                     metadata,
+                    || {
+                        if !self.lossy_utf8_columns.contains(&column_num) {
+                            return false;
+                        }
+                        self.first_lossy_utf8_column.get_or_insert(column_num);
+                        true
+                    },
                 )?));
             }
         }

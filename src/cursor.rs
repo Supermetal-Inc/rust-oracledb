@@ -76,7 +76,9 @@ impl Cursor {
     pub(crate) fn execute(
         &mut self,
         params: BindParameters,
+        lossy_utf8_columns: Vec<usize>,
     ) -> Result<(), Error> {
+        self.row_sink.lossy_utf8_columns = lossy_utf8_columns;
         let response = self.statement.get_execute_response(
             params,
             &mut self.row_sink,
@@ -111,6 +113,12 @@ impl Cursor {
     /// Returns the metadata of the columns associated with the cursor.
     pub fn columns(&self) -> &[Metadata] {
         self.row_sink.get_metadata()
+    }
+
+    /// Returns the zero-based index of the first column in which malformed
+    /// UTF-8 has been replaced during this query, including prefetched rows.
+    pub fn first_lossy_utf8_column(&self) -> Option<usize> {
+        self.row_sink.first_lossy_utf8_column
     }
 
     /// Returns the sql associated with the cursor.

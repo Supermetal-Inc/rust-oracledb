@@ -254,14 +254,22 @@ impl Statement {
     /// Executes the statement with the given parameters and returns a Cursor
     /// which can be used to iterate over the rows returned by the query. The
     /// statement that is executed must be a query.
-    pub fn query(
+    pub fn query(self, params: &[&dyn ToDbValue]) -> Result<Cursor, Error> {
+        self.query_with_lossy_utf8(params, Vec::new())
+    }
+
+    /// Replaces malformed UTF-8 with U+FFFD in the specified zero-based
+    /// result columns. All other columns retain strict decoding. This can
+    /// make distinct values identical, so avoid using it for keys.
+    pub fn query_with_lossy_utf8(
         mut self,
         params: &[&dyn ToDbValue],
+        columns: Vec<usize>,
     ) -> Result<Cursor, Error> {
         let bind_params = params.into();
         self.statement.check_binds(&bind_params)?;
         let mut cursor = Cursor::new(self)?;
-        cursor.execute(bind_params)?;
+        cursor.execute(bind_params, columns)?;
         Ok(cursor)
     }
 
@@ -300,7 +308,7 @@ impl Statement {
         let bind_params = named_params.into();
         self.statement.check_binds(&bind_params)?;
         let mut cursor = Cursor::new(self)?;
-        cursor.execute(bind_params)?;
+        cursor.execute(bind_params, Vec::new())?;
         Ok(cursor)
     }
 
