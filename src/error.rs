@@ -798,8 +798,15 @@ impl Error {
         Error::new(ErrorKind::OperationOnlySupportedOnBfile, None)
     }
 
+    /// The client usually catches this error, reads the next packet and
+    /// retries. It has no backtrace because that can happen for every packet
+    /// and capturing one takes a process-wide lock.
     pub(crate) fn out_of_data() -> Error {
-        Error::new(ErrorKind::OutOfData, None)
+        Error(Box::new(ErrorInner {
+            kind: ErrorKind::OutOfData,
+            cause: None,
+            backtrace: std::backtrace::Backtrace::disabled(),
+        }))
     }
 
     pub(crate) fn out_of_range(m: impl Into<String>) -> Error {
